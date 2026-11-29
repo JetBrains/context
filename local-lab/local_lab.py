@@ -344,6 +344,19 @@ def _resolve_jbcontext_binary(jbcontext_bin: str = "", jbcontext_version: str = 
     return p, h.hexdigest()
 
 
+def _resolve_jdk21_home() -> Path | None:
+    cand = Path.home() / "Library" / "Java" / "JavaVirtualMachines" / "ms-21.0.12.1" / "Contents" / "Home"
+    if cand.is_dir():
+        return cand
+    try:
+        out = subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True, stderr=subprocess.DEVNULL).strip()
+        if out and Path(out).is_dir():
+            return Path(out)
+    except Exception:
+        pass
+    return None
+
+
 def _jbcontext_version_str(binary: Path) -> str:
     env = dict(
         os.environ,
@@ -351,6 +364,9 @@ def _jbcontext_version_str(binary: Path) -> str:
         JBCONTEXT_ANALYTICS="false",
         JBCONTEXT_ERROR_REPORTING="false",
     )
+    jdk21 = _resolve_jdk21_home()
+    if jdk21 is not None:
+        env["JAVA_HOME"] = str(jdk21)
     proc = subprocess.run([str(binary), "--version"], env=env, capture_output=True, text=True, timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(f"jbcontext --version failed for {binary}: {(proc.stderr or proc.stdout)[:400]}")
@@ -579,11 +595,15 @@ def _ensure_mirror_workspace(repo_dir: Path, base_commit: str, task_id: str, run
 
 def _run_jbcontext_cmd(binary: Path, jbcontext_home: Path, args: list[str], *, home_override: Path | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
+    jdk21 = _resolve_jdk21_home()
+    if jdk21 is not None:
+        env["JAVA_HOME"] = str(jdk21)
     env.update(
         {
             "JBCONTEXT_NO_KEYCHAIN": "1",
             "JBCONTEXT_ANALYTICS": "false",
             "JBCONTEXT_ERROR_REPORTING": "false",
+            "JBCONTEXT_DISABLE_LOCAL_OVERLAY": "1",
             "JBCONTEXT_HOME": str(jbcontext_home),
             "HOME": str(home_override if home_override is not None else Path.home()),
         }
@@ -633,12 +653,18 @@ def _ensure_base_jbcontext_index(
         for cfg_args in (
             ["config", "set", "updates.auto-update", "false"],
             ["config", "set", "logging.remote", "false"],
-            ["config", "set", "storage", "local"],
             ["config", "set", "search.git-remote-url", remote_url, "--global"],
         ):
             r = _run_jbcontext_cmd(jbcontext_bin, build_jbc_home, cfg_args)
             if r.returncode != 0:
                 raise RuntimeError(f"jbcontext {' '.join(cfg_args)} failed: {(r.stderr or r.stdout)[-500:]}")
+        r_storage = _run_jbcontext_cmd(jbcontext_bin, build_jbc_home, ["config", "set", "runtime.storage", "local"])
+        if r_storage.returncode == 0:
+            _run_jbcontext_cmd(jbcontext_bin, build_jbc_home, ["config", "set", "runtime.inference", "remote"])
+        else:
+            r_leg = _run_jbcontext_cmd(jbcontext_bin, build_jbc_home, ["config", "set", "storage", "local"])
+            if r_leg.returncode != 0:
+                raise RuntimeError(f"jbcontext storage config failed: {(r_leg.stderr or r_leg.stdout)[-500:]}")
 
         t0 = time.monotonic()
         print(f"[{task_id}] building local jbcontext index for {repo_key}@{base_commit[:12]} ...", flush=True)
@@ -735,11 +761,15 @@ def _setup_trial_jbcontext(
     #   JetBrains App Daemon Unix socket on macOS while Claude Code itself stays in fake `home_dir`.
     wrapper = bin_dir / "jbcontext"
     real_home = str(Path.home())
+    jdk21 = _resolve_jdk21_home()
+    java_export = f'export JAVA_HOME="{jdk21}"\n' if jdk21 is not None else ""
     wrapper.write_text(
         "#!/bin/sh\n"
+        f"{java_export}"
         "export JBCONTEXT_NO_KEYCHAIN=1\n"
         "export JBCONTEXT_ANALYTICS=false\n"
         "export JBCONTEXT_ERROR_REPORTING=false\n"
+        "export JBCONTEXT_DISABLE_LOCAL_OVERLAY=1\n"
         f'export JBCONTEXT_HOME="{jbc_home}"\n'
         f'export HOME="{real_home}"\n'
         f'exec "{jbcontext_bin}" "$@"\n',
@@ -752,13 +782,18 @@ def _setup_trial_jbcontext(
         local_bin_link.unlink()
     local_bin_link.symlink_to(wrapper)
 
+    full_head = subprocess.run(
+        ["git", "-C", str(ws_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip() or base_commit
+
     remote_url = _default_git_remote_url(repo_key)
     cfg_steps: list[list[str]] = [
         ["config", "set", "updates.auto-update", "false"],
         ["config", "set", "logging.remote", "false"],
-        ["config", "set", "storage", "local"],
         ["config", "set", "search.git-remote-url", remote_url, "--global"],
-        ["config", "set", "eval.pinned-revision", base_commit, "--global"],
     ]
     if prompts_url:
         cfg_steps.append(["config", "set", "agent.prompts-location", prompts_url])
@@ -766,6 +801,21 @@ def _setup_trial_jbcontext(
         r = _run_jbcontext_cmd(jbcontext_bin, jbc_home, step)
         if r.returncode != 0:
             raise RuntimeError(f"[{task_id}] jbcontext {' '.join(step)} failed: {(r.stderr or r.stdout)[-500:]}")
+
+    r_rt = _run_jbcontext_cmd(jbcontext_bin, jbc_home, ["config", "set", "runtime.storage", "local"])
+    if r_rt.returncode == 0:
+        _run_jbcontext_cmd(jbcontext_bin, jbc_home, ["config", "set", "runtime.inference", "remote"])
+        r_rev = _run_jbcontext_cmd(jbcontext_bin, jbc_home, ["config", "set", "search.repository-revision", full_head, "--global"])
+        if r_rev.returncode != 0:
+            raise RuntimeError(f"[{task_id}] jbcontext search.repository-revision failed: {(r_rev.stderr or r_rev.stdout)[-500:]}")
+    else:
+        for legacy_step in (
+            ["config", "set", "storage", "local"],
+            ["config", "set", "eval.pinned-revision", full_head, "--global"],
+        ):
+            r_leg = _run_jbcontext_cmd(jbcontext_bin, jbc_home, legacy_step)
+            if r_leg.returncode != 0:
+                raise RuntimeError(f"[{task_id}] jbcontext {' '.join(legacy_step)} failed: {(r_leg.stderr or r_leg.stdout)[-500:]}")
 
     status_res = _run_jbcontext_cmd(jbcontext_bin, jbc_home, ["status", "--json-output", "--project-path", str(ws_dir)], cwd=ws_dir)
     if status_res.returncode != 0 or "No indices found" in (status_res.stdout or ""):
@@ -873,6 +923,17 @@ def _extract_jbcontext_output_files(txt: str) -> tuple[set[str], set[str]]:
     cur_file = ""
     in_related = False
     for ln in (txt or "").splitlines():
+        m_new = re.match(
+            r"^\s*\d+\.\s+\d+\.\d+\s+x\d+\s+\[[a-z-]+\]\s+(?:[^\s:]+:\s+)?([^\s(]+)",
+            ln,
+        )
+        if m_new:
+            in_related = False
+            cur_file = _norm_repo_path(m_new.group(1))
+            if cur_file:
+                all_files.add(cur_file)
+                snippet_files.add(cur_file)
+            continue
         m = re.match(
             r"^\s*\d+\.\s+(?:\[[a-z-]+\]\s+)?(?:[^:]+:\s+)?File:\s+(.+?)(?:\s+\(\d+L\))?(?:\s+\[[^\]]+\])?\s*$",
             ln,
@@ -892,6 +953,15 @@ def _extract_jbcontext_output_files(txt: str) -> tuple[set[str], set[str]]:
             in_related = False
             continue
         if in_related:
+            mt_new = re.match(
+                r"^\s*-\s+\d+\.\d+\s+x\d+\s+\[test\]\s+(?:[^\s:]+:\s+)?([^\s(\[]+)",
+                ln,
+            )
+            if mt_new:
+                tf = _norm_repo_path(mt_new.group(1))
+                if tf:
+                    all_files.add(tf)
+                continue
             mt = re.match(r"^\s*-\s+(?:\[[a-z-]+\]\s+)?(.+?)(?:\s+\(\d+L\))?(?:\s+\[[^\]]+\])?\s*$", ln)
             if mt:
                 tf = _norm_repo_path(mt.group(1))
@@ -1963,11 +2033,22 @@ def _build_local_cli() -> dict[str, str]:
     """Build `indexing-cli` JVM distribution from `/Users/mihajlo.linic/PycharmProjects/jetbrains-ai-platform`."""
     if not AI_PLATFORM_WORKTREE.is_dir():
         raise SystemExit(f"jetbrains-ai-platform worktree not found at {AI_PLATFORM_WORKTREE}")
-    jdk21 = Path.home() / "Library" / "Java" / "JavaVirtualMachines" / "ms-21.0.12.1" / "Contents" / "Home"
+    jdk21 = _resolve_jdk21_home()
     env = dict(os.environ)
-    if jdk21.is_dir():
+    if jdk21 is not None and jdk21.is_dir():
         env["JAVA_HOME"] = str(jdk21)
         env["PATH"] = f"{jdk21 / 'bin'}:{env.get('PATH', '')}"
+    if not env.get("SPACE_USERNAME") or not env.get("SPACE_PASSWORD"):
+        junie_env = Path("/Users/mihajlo.linic/PycharmProjects/junie-agent/.env")
+        if junie_env.is_file():
+            kv = {}
+            for line in junie_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    kv[k.strip()] = v.strip().strip('"').strip("'")
+            if kv.get("JB_SPACE_USERNAME") and kv.get("JB_SPACE_TOKEN"):
+                env.setdefault("SPACE_USERNAME", kv["JB_SPACE_USERNAME"])
+                env.setdefault("SPACE_PASSWORD", kv["JB_SPACE_TOKEN"])
     cmd = [
         "./gradlew",
         ":indexing:indexing-cli:installDist",

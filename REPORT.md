@@ -344,3 +344,117 @@ All runs used `claude-opus-5-5` at `medium` effort with `jbcontext 0.9.21.1593 -
    - a way to stop `| grep File:` without losing the bare-path advice;
    - formatter changes: one matched line per bare `File:` path, at most 1 snippet per file (on `jcp-434`, 4 of 5 snippets came from `ClientCodegenConfigTest.kt`), and removing the "Update … available" line.
 6. **Next validation:** run neutral v2 with ≥3 seeds on all 12 local tasks (`all12`), including tasks the instruction's examples don't describe, to check for overfitting. Measure both the call rate and whether the agent opens a result file it couldn't have reached from the issue's names. After that, run a full 522-trial TeamCity eval.
+
+---
+
+## Role-Descriptor Formatter, Live 522-Trial Progression (`v1` -> `v3`), and Manual-Read Metadata Audit
+
+### 1. Live `SWE-bench LG Private` (`522` Trials) Progression (`claude-opus-5-5`, `medium`, CLI `2.1.322`)
+
+Pairing the body-less `RoleDescriptorFormatter` (`[role]`, `(NL)`, `used by:/refs:/peers:`, `Lstart-end: Type > sig`, `does:`/`values:`, `Related tests:`) against matched baseline `jcp-1899094` (`#7623349` + `#7625792`) and stock `jbcontext 0.9.21.1593` (`jcp-1899090`, no `PrefetchHook`):
+
+| Run (`Ultimate` + `BenchRoom LG`) | Solved (`Ult` / `BR` / `All`) | `junie_cost` `Δ` (`stat_cost` `Δ`) | Wall Duration `Δ` (`API` `Δ`) | `jbcontext` Callers (`Ult` / `BR`) | Unpiped Rate |
+|---|---|---|---|---|---|
+| **Baseline `jcp-1899094`** | `89` / `201` / **`290`** (`55.6%`) | `$397.01` (`$371.49` act) | `224.6s` (`109.6s`) | — | — |
+| **Stock `0.9.21.1593` (`jcp-1899090`)** | `84` / `197` / `281` (`53.9%`) | `-2.7%` (`-2.7%`) | `+4.4%` (`-0.2%`) | `90.5%` / `61.5%` | `~8%` |
+| **`v1` Neutral + `ROLES` (`#7735020`+`27`)** | **`90`** / `185` / `275` (`52.7%`) | `-9.0%` | `-4.9%` (`-11.8%`) | `63.5%` / `58.9%` | `98.8%` |
+| **`v2` Strict + `ROLES` (`#7750256`+`63`)** | `86` / `194` / `280` (`53.7%`) | `-8.6%` (`-13.9%` BR excl. `1992`) | — | **`100.0%` / `98.4%`** | **`99.3%`** |
+| **`v3` NonAgg + `ROLES` (`#7753940`+`55`)** | **`89`** / `192` / **`281`** (`53.8%`) | **`-8.2%` (`-10.0%` `stat_cost`)** | **`-11.6%` (`-16.5%` API)** | `79.4%` / `59.0%` | **`97.7%`** |
+
+Key lessons from `v1 -> v2 -> v3`:
+- **Banning Turn-1 `grep` (`v2`) hurt accuracy** (`YT_IDEA-339229` `2/3 -> 0/3`), whereas restoring non-aggressive Turn-1 `jbcontext + grep` chaining + full-file pre-edit reads + softened `Related tests:` (`v3`) recovered `89/126` on Ultimate and hit **`-11.6%` wall-clock (`-16.5%` API) and `-10.0%` `statistics.json` cost** overall.
+- **Three remaining gaps identified in `v3`** (implemented in `0.9.23-role-descriptors-v1` + prompt `c5edbc5`):
+  1. **`0.9.21.1593` lacked `PrefetchHook`**: Publishing a native `dev` CLI (`0.9.23-role-descriptors-v1` from `JetBrains/jetbrains-ai-platform` `mihajlo/jbcontext-alignment` at `ba46bdcd72`) enables native `RoleDescriptorFormatter` + `PrefetchHook`, removing the `~12-15s` cold CLI call on Ultimate and delivering prefetched role descriptors to the `41.0%` of `BenchRoom LG` trials with repo-local `CLAUDE.md`/`AGENTS.md` that skipped `jbcontext`.
+  2. **Non-aggressive 1-line Turn-1 chaining opener** (`mihajlo/role-descriptors-nonaggressive-v2`, `c5edbc5`): Added *"Open code lookup by chaining `jbcontext search` with your first `grep` or `cat` (`jbcontext search \"...\"; grep -rn \"...\" .`), even when the repo has an `AGENTS.md`/`CLAUDE.md` or the issue names a symbol (unless prefetched search results are already in context)"* above the blast-area narrative (zero `MUST` or `grep` bans).
+  3. **`#1-#3` 1-line matched-code & literal-query disambiguation in `RoleDescriptorFormatter`** (`ba46bdcd72`): Top 3 entries now include one annotation-stripped verbatim `match L<N>: <code>` line plus `[no literal: <term>]` / `[0 literal query terms]` when explicit code-style tokens or bundle-wide domain terms (e.g., `offload` on `TeamCity-2009`, `tarball-` on `YT_IDEA-339229`) are absent.
+
+---
+
+### 2. Trajectory Audit of Post-`jbcontext` Manual Reads (`#7753940` + `#7753955`, `332` Caller Trials)
+
+To find what metadata the agent still has to gather manually *after* seeing `RoleDescriptorFormatter` output, we extracted all **`4,714` manual file reads** (`Read`, `cat`, `sed -n`, `head`) and **`824` targeted in-file greps** across all `332` active `v3` caller trials (`100` Ultimate + `232` BenchRoom LG) and joined every read path against each trial's ground-truth `patch.patch`.
+
+#### 2.1 Overall Manual-Read Breakdown (Verified Against Final `patch.patch`)
+
+| Read Category | Reads (`% of 4,714`) | Unique Trial-Files | Reads / File | Dominant Read Modes |
+|---|---:|---:|---:|---|
+| **Out-of-bundle, NOT edited** | **`2,393` (`50.8%`)** | `2,044` | `1.17` | `cat:full`, `sed:slice`, `top_header` (`L1-65`) |
+| **Out-of-bundle, EDITED** | **`878` (`18.6%`)** | `606` | `1.45` | `cat:full`, `sed:slice`, `Read:slice` |
+| **In-bundle primary (`#1-#15`), EDITED** | `558` (`11.8%`) | `345` | `1.62` | `cat:full`, `Read:slice`, `sed:slice` |
+| **In-bundle primary (`#1-#15`), NOT edited** | `458` (`9.7%`) | `423` | `1.08` | `cat:full` (`<=200L`), `sed:slice` (`>200L`) |
+| **In-bundle `Related tests:`, EDITED** | `319` (`6.8%`) | `184` | **`1.73`** | `sed:slice` (`60%`), `cat:full`, `sed:top_header` |
+| **In-bundle `Related tests:`, NOT edited** | `108` (`2.3%`) | `84` | `1.29` | `sed:slice`, `cat:full`, `sed:top_header` |
+
+#### 2.2 Bundle Zone Utilization & Edit Precision
+
+| Bundle Zone | Entries Shown | Manually Read (`% Shown`) | Edited in `patch.patch` (`% of Read`) | Read-Only / Triage (`% of Read`) | Gold Files Present |
+|---|---:|---:|---:|---:|---:|
+| **`#1-#3`** | `960` | `435` (**`45.3%`**) | `246` (**`56.6%`**) | `189` (`43.4%`) | `218` |
+| **`#4-#8`** | `1,264` | `215` (`17.0%`) | `71` (`33.0%`) | `144` (`67.0%`) | `73` |
+| **`#9-#15`** | `1,204` | `118` (`9.8%`) | `27` (`22.9%`) | `91` (`77.1%`) | `32` |
+| **`Related tests:`** | `1,198` | `268` (`22.4%`) | `184` (**`68.7%`**) | `84` (`31.3%`) | `0` |
+
+#### 2.3 Why Opus Read `423` In-Bundle Primary Files Without Editing Them
+1. **`39.5%` (`167 / 423`) — Unrelated-module false-positive neighbors**: Plausible class/method signatures from neighboring features (`HttpRequestPsiConverter`, `RepositoriesSearchUtil`, `DslExternalEditorWrapperConfig`). Directly targeted by `#1-#3` `match L<N>:` + `[no literal: ...]` disambiguation (`ba46bdcd72`).
+2. **`47.7%` (`202 / 423`) — Same-subsystem collaborator / contract reads** (`75` same-package caller/callee/DTO/helper + `127` same-module controller/service/model): Opus read these not to edit them, but to extract **5 header/contract details currently stripped by `RoleDescriptorFormatter`** (measured across `110` `seed=1` caller tasks):
+   - **Supertypes / implemented interfaces** (`157` files; `OuterType > method` currently drops `: SuperClass` / `implements Foo`).
+   - **DI / config / route annotations** (`47` DI/config `@Configuration`/`@Bean`/`@Service`/`@ExtensionImpl` + `12` HTTP route `@RestController`/`@RequestMapping`/`@GetExchange` files, currently stripped by `stripAnnotations = true`).
+   - **DTO / record / primary-constructor fields** (`46` files; `collapseSignature` clips long primary constructors at `112` chars and `extractMemberSignatures` scans only after `{`, missing Kotlin constructor `val`/`var` props and Java `private final` fields).
+   - **`companion object` / `static final` constants** (`42` files + `38` targeted constant greps like `grep 'MONGO_' MicronautDataConstants.java`).
+3. **`6.9%` (`29 / 423`) — Gold files read in the bundle and left unedited**, and **`5.9%` (`25 / 423`) — Same-package peer templates** read to copy an existing pattern.
+
+#### 2.4 Why `69.4%` (`3,271 / 4,714`) of All Reads Happen Outside the Bundle
+Tracing all `683` unique out-of-bundle non-test file reads (including `69` out-of-bundle gold files) on the `110` `seed=1` caller tasks back to the contents of `#1-#8`:
+- **`53.6%` (`37 / 69`) of ALL out-of-bundle gold files** are **1-hop outgoing references already written inside `#1-#8`**:
+  - `37.7%` (`26 / 69` gold, `136 / 683` reads): same-package/module types or callees referenced inside `#1-#8` bodies (e.g. `SpringBootConfigKeysCollector`, `QsPanacheQueryPrefixSuffixBuilder`, `StorageService`, `PersistentStorageClaimService`).
+  - `15.9%` (`11 / 69` gold, `63 / 683` reads): explicit `import`s (`7.2%`), `extends`/`implements` supertypes (`4.3%`, e.g. `MongoDBJsonQueryConsoleProvider`), or constructor/field types (`4.3%`) of `#1-#8`.
+  - **`91.9%` (`34 / 37`) of those 1-hop outgoing gold files were completely hidden** from the bundle output because `computeIntraBundleLinks` only links `#i <-> #j` when `#j` already ranked in top-15 (`shownPrimary`).
+- **`46.4%` (`32 / 69`) of out-of-bundle gold files** (`70.9%` of out-of-bundle reads) are **1-hop incoming callers, subtype implementations, DI registrations (`app/module/rest.kt`), or config files (`application-staging.conf`)** found via repo-wide `grep`.
+
+---
+
+### 3. Ranked Next Metadata Additions for `RoleDescriptorFormatter` (Zero Index/Server Changes)
+
+1. **1-hop local symbol resolution (`ext refs:` / `super:`) on `#1-#5` (Highest impact — targets `53.6%` of missed gold files & `~500+` discovery reads):**
+   - Using the already-loaded `flines` of `#1-#5`, resolve repo-local `extends`/`implements` supertypes, constructor-injected `val`/`private final` collaborator types, and explicit repo-internal `import`s to their workspace path + `(NL)` when they are not already in `#1-#15` (e.g. `deps: StorageService (storage/StorageService.kt, 142L), extends MongoDBJsonQueryConsoleProvider (...kt, 88L)`). Eliminates the 2-turn `cat #1 -> grep class Foo -> cat Foo` hop.
+2. **Preserve class-header contracts on `#1-#5` (`: SuperType`, key annotations, DTO/constructor fields, and public constants — targets `47.7%` collaborator reads):**
+   - Keep `: SuperType` on `OuterType(: SuperType) > method` breadcrumbs; surface 1 compact `annotations:` / route prefix (`@RestController("/api/environments")`, `@ExtensionImpl`); extract Kotlin primary-constructor `val`/`var` + Java `private final` fields on `[main]`/`[data]` DTOs & services; and list `const val` / `static final` constant names on constant-holder classes.
+3. **Named test spans & test-base tag in `Related tests:` (Targets `427` test reads at `1.73` reads/file + `55` test header reads):**
+   - Render `- [test] FooTest.kt (723L, : HeavyPlatformTestCase) [L410-445: testDuplicateMirror; L890-920: testSyncStatus]` instead of anonymous `[L410-445, L890-920]`, letting Opus jump straight to the single relevant test method without slicing `L1-80` and 3-4 test ranges.
+4. **Compact unmatched-member outline on large (`>200L`) primary hits (Targets multi-slice reads & `108` in-bundle `grep` calls):**
+   - When a `>200L` file shows 1-2 matched spans, append 1 line of remaining public callable/constant names (`other api: parseHeader, normalizePath, DEFAULT_TIMEOUT` with line numbers) so Opus sees sibling methods and constants without running `grep -n "fun "` or repeated `sed -n` slices.
+
+---
+
+## Pure Semantic Diversification & Behavioral Role Taxonomy (`exp_semantic_roles_v2`)
+
+To keep `jbcontext` cleanly separated from 1-hop structural graph prototypes (`decider-rag`), we scoped `jbcontext` strictly to **semantic retrieval, anti-overattraction diversification, and intrinsic entity role/importance metadata** (dropping cross-file `used by:` and `refs:` links), and consulted `claude-opus-5-5` (`--effort high`) on the exact internal file-role distinctions it makes during Turn-2 read triage.
+
+### 1. Opus 5.5 Consultation on Internal File-Role Taxonomy
+
+- **Why architectural-layer names fail:** Opus advised against layer labels like `[controller]` / `[service]` / `[client]`, which collapse in IDE/PSI, compiler, Gradle-plugin, and CLI codebases (`Ultimate`, `code-engine`, `TeamCity`) and tempt false skips when business logic lives inside a controller or client.
+- **9 behavioral source roles + evidence shape summary:** Opus proposed classifying source files by **behavioral/structural obligation** (`[contract]`, `[entry]`, `[rule]`, `[impl]`, `[model]`, `[enum]`, `[wiring]`, `[io]`, `[util]`, plus `[gen]` for generated files and `[ci]`, `[build]`, `[config]`, `[schema]`, `[data]`, `[docs]`, `[test]`, `[fixture]`), paired with a compact **evidence shape summary** `(<NL>L | <kind Name : Super> | <N fun / sigs / items>)` so every role badge is self-verifying.
+- **Zero false demotions across all 23 gold files (`all12`):** Testing declaration-gated classification across all 12 local-lab repositories (`23` gold files + `140` non-gold returned files) yielded **`0 / 23` (`0.0%`) false demotions** (`17 [impl]`, `3 [enum]` allowlists, `1 [util]`, `1 [entry]`, `1 [ci]`), while tagging interfaces as `[contract]`, HTTP/repo wrappers as `[io]`, CLI/HTTP entry points as `[entry]`, and DTOs as `[model]`.
+
+### 2. Semantic Pool Expansion & Diversification (`indexing-cli` + `indexing-code-client-search`)
+
+1. **100-chunk retrieval pool + pre-rerank per-file chunk capping (`EmbarkSearchClient`, `CascadingSearchClient`, `SearchCommand`):**
+   - Expanded initial retrieval in `ROLES` mode from `50` to `100` chunks (`SearchAPI.MAX_SEARCH_RESULTS`), recording pre-cap chunk multiplicity (`x<hits>`) before pruning reranker input to `<= 3` chunks per production file, `<= 2` per test file, and `0` `testData` chunks.
+   - Added **starvation refill (`offset = 100`)** when the first `100` chunks yield `< 6` unique primary files (e.g. `jcp-433`, where `NimbusJwtAuthProviderTest.kt` previously consumed `61/100` chunks), plus multi-hit starvation score-floor recovery (`> 0.15` when `rawHits >= 3` and `< 6` primary files).
+2. **Directory/module diminishing-returns diversification + relative confidence cliff (`RoleDescriptorFormatter`):**
+   - Kept `#1-#2` strictly by raw semantic score, then applied diminishing returns starting on the 3rd file from the same directory (`-0.04`) and 4th from the same module (`-0.015`), exempting `peers(: SuperType)` and `peers(*Suffix)` siblings of already-selected files, with adaptive compact 1-line tail expansion (`#13-#20`) on flat score curves and result-relative `--- weaker semantic matches (prev -> next) ---` dividers.
+   - Removed `used by:` and `refs:` completely; added reason-tagged `peers(: SuperType)` / `peers(*Suffix)` (with primary-constructor parameter stripping so `: Type` constructor args never leak as supertypes), named `+K matched spans: L...`, and named test methods in `Related tests:`.
+   - Upgraded `PrefetchHook` to retain up to `10` full role-descriptor blocks, deduplicate across sub-queries by file path with multi-query RRF priority, and allow a 2nd symbol-free behavioral query on named-anchor tasks.
+3. **Offline 12-repo retrieval benchmark (`all12`):**
+   - Unique primary files surfaced averaged **`11.75` files/query** (`33-94` lines total), `< 6`-file starvation fell to **`2 / 12`** (genuinely small single-file subsystems `340` and `129`), and **primary gold-file recall reached `20 / 23` (`87.0%`)** — including **`4 / 4` (`100%`) at `#1-#4` on `jcp-433`** and surfacing the unnamed `PsiJavaScriptCodeBlockProvider.kt` at `#5` on `129`.
+
+### 3. Local-Lab End-to-End Validation (`exp_semantic_roles_v2`, `claude-opus-5-5` `medium`)
+
+| Task | `jbcontext` Call | Solved | Turns / Tools | Cost / Duration | Gold Recall (`vis_rec`) | Behavioral Observation |
+|---|---|---|---:|---:|---:|---|
+| `pat-145174` | `1` (`unpiped`) | **PASS** | **`6` / `6`** | `$0.315` / `77.0s` | `0.50` (`1.00` w/ parser) | Solved in 6 turns (`post_grep=False`); `#1 [impl] YouTrackModule.kt (x12)` `match L102` pinpointed `ON_RESOLVED` check immediately. |
+| `jcp-434` | `1` (`unpiped`) | **PASS** | **`6` / `5`** | **`$0.244` / `62.3s`** | `0.67` | Surfaced `[ci] reusable-publish-generated-client.yml` at `#3` (`match L23`); patched workflow + `ClientCodegenConfig.kt` + `GeneratorConfig.kt` + `MainClientGenerator.kt` in 6 turns. |
+| `aip-431` | `1` (`unpiped`) | **PASS** | `10` / `9` | `$0.277` / `66.6s` | **`1.00`** | `#1-#3` tagged `[enum] (... | 203/190 items)` with `peers(*Countries)` + `#5 [enum] CountryISO.kt`; read & updated all 3 allowlists in parallel. |
+| `751` | `1` (`unpiped`) | **PASS** | `9` / `8` | `$0.322` / `102.3s` | **`1.00`** | Zero wasted read on `#3 [contract] GitDiffProvider.kt (81L | interface GitDiffProvider | 6 sigs)` and zero reads below `--- weaker semantic matches (0.88 -> 0.36) ---`. |
+| `129` | `1` (`unpiped`) | FAIL | `20` / `20` | `$0.876` / `221.5s` | **`1.00`** | Rescued unnamed `#5 PsiJavaScriptCodeBlockProvider.kt` (`peers(*CodeBlockProvider)`); edited both gold files (algorithm-logic failure). |
+| **Summary** | **`5/5` (`100%` unpiped)** | **`4/5` (`80%`)** | **`10.2` / `9.6` avg** | **`$0.407` avg** | **`0.83` avg** | Voluntary calling (`0` `MUST`/`MANDATORY`), faster orientation (`6t` on `pat-145174` & `jcp-434`), clean `[contract]`/cliff skip behavior. |
