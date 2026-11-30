@@ -110,3 +110,19 @@ export function placeHit(hit: ParsedHit, workspace: Workspace | null, searchDir 
   else path = join(searchDir, hit.path)
   return path === null ? hit : { ...hit, label: null, path, inRepo: repo.name }
 }
+
+// A hit of `jbcontext search --git-remote-url <url>`: named from that repository's root,
+// without a label. A workspace checkout of that repository places it like its own hits;
+// any other is a remote hit, labelled by its repositoryId.
+export function placeRemoteHit(hit: ParsedHit, url: string, workspace: Workspace | null): ParsedHit {
+  const key = normalizeRepo(url)
+  const checkout = workspace?.repos.find(repo => repo.isLocal && repo.key === key)
+  if (checkout) return { ...hit, label: null, path: join(checkout.dir, hit.path), inRepo: checkout.name }
+  return { ...hit, label: key, inRepo: urlName(url), remote: key }
+}
+
+// The repository a `jbcontext search` command scopes to with `--git-remote-url`, if any.
+export function remoteUrlOf(command: string): string | null {
+  const match = /--git-remote-url(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command)
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null
+}

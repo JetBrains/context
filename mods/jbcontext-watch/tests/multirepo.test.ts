@@ -175,7 +175,7 @@ test('umbrella: a name grep could not find here, defined in another checkout the
     use('libs/lib-c/src/RetryBackoff.kt', READ, 11),
   ])
   expect(seen[3]).toMatch(/^↳ defined in another repo \(lib-c\)/)
-  expect(describeTrail(trailOf(ledger.searches[0]!)).find(line => line.kind === 'cross')?.note).toBe('defines RetryBackoff, where greps came up empty')
+  expect(describeTrail(trailOf(ledger.searches[0]!)).find(line => line.kind === 'cross')?.note).toBe('defines RetryBackoff, where searches for it came up empty')
 })
 
 test('one repository, or uses in the home checkout only: no cross-repo effect', () => {

@@ -1327,3 +1327,76 @@ test('an umbrella session: checkouts found below it, a hit in another one whose 
   expect(await band.find({ text: /jbcontext delivered: .*1 from another repo/ })).toBeDefined()
   await band.unmount()
 })
+
+test('org-wide: an empty GitHub search, a --git-remote-url search, its hit read through gh, its class used here', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('fs.read', async () => {
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => h($.ui.resolve(e).Text, {}, 'engine') as RenderElement)
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+    if (e.argv.includes('remote')) return ran('git@github.com:acme/widgets.git\n')
+    return ran(`${HEAD}\n`)
+  })
+  const remoteOutput = [
+    'Searched revision: 3f2c1ab9d0e1',
+    '',
+    '1. File: src/billing/RetryBackoff.kt',
+  ].join('\n')
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    const command = String(call.command ?? '')
+    if (command.startsWith('gh search')) return { ref: 1, result: { stdout: '', stderr: '', interrupted: false }, text: '(Bash completed with no output)' } as never
+    if (command.includes('jbcontext search')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: { stdout: remoteOutput, stderr: '', interrupted: false }, text: remoteOutput } as never
+    }
+    if (command.startsWith('gh api')) {
+      const source = 'package acme.billing\n\nclass RetryBackoff(private val baseDelayMs: Long) {\n}'
+      return { ref: 1, result: { stdout: source, stderr: '', interrupted: false }, text: source } as never
+    }
+    return { ref: 1, result: { filePath: call.file_path, originalFile: 'class Client {}', structuredPatch: [{ oldStart: 1, oldLines: 1 }] }, text: 'ok' } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'reuse the billing retry backoff', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'gh search code "retry delay" --owner acme' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'jbcontext search --git-remote-url github.com/acme/billing "retry delay between billing attempts"' } as never)
+  await $.tool.call({ tool: 'Bash', command: `gh api repos/acme/billing/contents/src/billing/RetryBackoff.kt -H "Accept: application/vnd.github.raw" | sed -n '1,40p'` } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/Client.kt', old_string: 'class Client {}', new_string: 'class Client { val backoff = RetryBackoff(100) }' } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await row.find({ text: /↳ defined in another repo \(billing\) · found after 1 empty GitHub search$/ })).toBeDefined()
+  expect(await row.find({ text: /gh search code "retry delay" --owner acme/ })).toBeDefined()
+  expect(await row.find({ text: /gh billing:src\/billing\/RetryBackoff\.kt:1-40/ })).toBeDefined()
+  expect(await row.find({ text: /defines RetryBackoff, now used in src\/Client\.kt/ })).toBeDefined()
+  await row.unmount()
+
+  const band = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  expect(await band.find({ text: /jbcontext delivered: 1 found after empty GitHub searches · .*1 from another repo/ })).toBeDefined()
+  await band.unmount()
+})

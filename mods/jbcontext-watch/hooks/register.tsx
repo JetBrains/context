@@ -16,11 +16,13 @@ import {
   commandDir,
   shellEdits,
   introducedWords,
+  isGithubSearch,
   isZero,
   localPathsInRepo,
   parseLocalOutcome,
   parseSearchOutput,
   reduce,
+  remoteRead,
   shellRead,
   toRepoPath,
   trailOf,
@@ -36,6 +38,8 @@ import {
   cleanDir,
   declaredEntries,
   placeHit,
+  placeRemoteHit,
+  remoteUrlOf,
   repoOfPath,
   urlName,
 } from './workspace'
@@ -686,6 +690,15 @@ function editDetail(e: Record<string, unknown>, result: unknown): { path: string
   return { path, detail: { kind: 'edit', hunks, oldLines: olds.flatMap(old => old.split('\n')) } }
 }
 
+const MAX_REMOTE_LINES = 600
+
+// What a remote read printed: a shell command's own output, else the text the model read.
+function remoteText(tool: string, outcome: CallOutcome): string {
+  const stdout = (outcome.result as { stdout?: unknown } | undefined)?.stdout
+  if (tool === 'Bash' && typeof stdout === 'string') return stdout
+  return typeof outcome.text === 'string' ? outcome.text : ''
+}
+
 // The identifiers an edit brought into its file, for what it took from another repository.
 function editWords(e: Record<string, unknown>, result: unknown): string[] {
   const texts = (keys: string[]) =>
@@ -736,12 +749,15 @@ function effectEvent(
     const output = tool === 'Bash' && outcome.isError !== true && typeof stdout === 'string' ? stdout : text
     const local = parseLocalOutcome(tool, e, output, outcome.isError === true)
     const command = typeof e.command === 'string' ? e.command : null
+    const isGithub = command !== null && isGithubSearch(command)
     return {
       type: 'local',
       loop,
       seq: doneSeq,
       outcome: local.outcome,
-      paths: localPathsInRepo(local.paths, command, root(), shellDir),
+      // A GitHub search's results are no files of this checkout.
+      paths: isGithub ? [] : localPathsInRepo(local.paths, command, root(), shellDir),
+      ...(isGithub ? { source: 'github' as const } : {}),
       patterns: local.patterns,
       id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
       label: localLabel(tool, e),
@@ -757,7 +773,10 @@ function effectEvent(
       loop,
       doneSeq,
       query: searchQuery(tool, e) ?? '',
-      hits: parsed.hits.map(hit => placeHit(hit, workspace, workspaceDir(dir) ?? undefined)),
+      hits: parsed.hits.map(hit => {
+        const remote = tool === 'Bash' ? remoteUrlOf(String(e.command ?? '')) : null
+        return remote ? placeRemoteHit(hit, remote, workspace) : placeHit(hit, workspace, workspaceDir(dir) ?? undefined)
+      }),
       repoKey,
       cwdRepo: workspace?.cwdRepo ?? null,
     }
@@ -781,6 +800,21 @@ function effectEvent(
         },
       ]
     })
+  }
+  // A remote repository's file read through `gh api` or a GitHub URL.
+  const remote = role === 'read' ? remoteRead(tool, e) : null
+  if (remote) {
+    return {
+      type: 'use',
+      path: remote.path,
+      startSeq,
+      doneSeq,
+      detail: { kind: 'read', start: remote.start, end: remote.end, isPartial: remote.isPartial },
+      id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
+      tool: tool === 'Bash' ? 'gh' : tool,
+      remote: remote.key,
+      lines: remoteText(tool, outcome).split('\n').slice(0, MAX_REMOTE_LINES),
+    }
   }
   const use = role === 'read' ? readDetail(e, outcome.result) : editDetail(e, outcome.result)
   if (use === null) return null
