@@ -1233,3 +1233,170 @@ test('after the turn the band lists 3 deliveries a page, p and n turn pages, a n
   expect(await ui.find({ text: /of 4/ })).toBeUndefined()
   await ui.unmount()
 })
+
+test('an umbrella session: checkouts found below it, a hit in another one whose definition an edit here uses', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })
+  on('fs.list', async (_$, e) => ({ value: e.path === '/u' ? [dir('service-a'), dir('libs'), dir('node_modules')] : e.path === '/u/libs' ? [dir('lib-c')] : [] }))
+  on('fs.exists', async (_$, e) => ({ value: ['/u/service-a/.git', '/u/libs/lib-c/.git', '/u/service-a', '/u/libs/lib-c'].includes(e.path) }))
+  on('fs.read', async () => {
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  // The umbrella folder is no checkout; each checkout below it has its remote.
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    const at = e.argv[1] === '-C' ? e.argv[2] : ''
+    if (e.argv.includes('remote') && at === '/u/service-a') return ran('git@github.com:acme/service-a.git\n')
+    if (e.argv.includes('remote') && at === '/u/libs/lib-c') return ran('git@github.com:acme/lib-c.git\n')
+    return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const output = [
+    '1. service-a: File: service-a/src/Client.kt',
+    '  Content:',
+    '      10| class Client(private val http: HttpClient) {',
+    '',
+    '---',
+    '',
+    '1. lib-c: File: libs/lib-c/src/RetryBackoff.kt',
+    '  Content:',
+    '       5| class RetryBackoff(val baseDelayMs: Long) {',
+  ].join('\n')
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool.startsWith('mcp__')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: {}, text: output } as never
+    }
+    if (e.tool === 'Read') return { ref: 1, result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 30, startLine: 1, totalLines: 30 } }, text: '...' } as never
+    return {
+      ref: 1,
+      result: { filePath: call.file_path, originalFile: 'class Client(private val http: HttpClient) {}', structuredPatch: [{ oldStart: 10, oldLines: 1 }] },
+      text: 'ok',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/u', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'make the client back off', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/u/service-a/src/Main.kt' } as never)
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'how do retries back off between attempts' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/u/service-a/src/Client.kt', old_string: 'HttpClient) {', new_string: 'HttpClient, val backoff: RetryBackoff) {' } as never)
+  await clock.settle()
+
+  let badge = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await badge.find({ text: /↳ defined in another repo \(lib-c\)/ })).toBeDefined()
+  await badge.unmount()
+  // An in-place shell edit of the hit there, run from the umbrella folder: changed in another repo.
+  await $.tool.call({ tool: 'Bash', command: `perl -i -pe 'print "// note\\n" if $. == 5' libs/lib-c/src/RetryBackoff.kt` } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await row.find({ text: /↳ changed in another repo \(lib-c\) · .*exact lines · 2 files changed/ })).toBeDefined()
+  expect(await row.find({ text: /perl libs\/lib-c\/src\/RetryBackoff\.kt:5/ })).toBeDefined()
+  expect(await row.find({ text: /changed in another repo \(lib-c\)$/ })).toBeDefined()
+  await row.unmount()
+
+  const band = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  expect(await band.find({ text: /jbcontext delivered: .*1 from another repo/ })).toBeDefined()
+  await band.unmount()
+})
+
+test('org-wide: an empty GitHub search, a --git-remote-url search, its hit read through gh, its class used here', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('fs.read', async () => {
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => h($.ui.resolve(e).Text, {}, 'engine') as RenderElement)
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+    if (e.argv.includes('remote')) return ran('git@github.com:acme/widgets.git\n')
+    return ran(`${HEAD}\n`)
+  })
+  const remoteOutput = [
+    'Searched revision: 3f2c1ab9d0e1',
+    '',
+    '1. File: src/billing/RetryBackoff.kt',
+  ].join('\n')
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    const command = String(call.command ?? '')
+    if (command.startsWith('gh search')) return { ref: 1, result: { stdout: '', stderr: '', interrupted: false }, text: '(Bash completed with no output)' } as never
+    if (command.includes('jbcontext search')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: { stdout: remoteOutput, stderr: '', interrupted: false }, text: remoteOutput } as never
+    }
+    if (command.startsWith('gh api')) {
+      const source = 'package acme.billing\n\nclass RetryBackoff(private val baseDelayMs: Long) {\n}'
+      return { ref: 1, result: { stdout: source, stderr: '', interrupted: false }, text: source } as never
+    }
+    return { ref: 1, result: { filePath: call.file_path, originalFile: 'class Client {}', structuredPatch: [{ oldStart: 1, oldLines: 1 }] }, text: 'ok' } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'reuse the billing retry backoff', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'gh search code "retry delay" --owner acme' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'jbcontext search --git-remote-url github.com/acme/billing "retry delay between billing attempts"' } as never)
+  await $.tool.call({ tool: 'Bash', command: `gh api repos/acme/billing/contents/src/billing/RetryBackoff.kt -H "Accept: application/vnd.github.raw" | sed -n '1,40p'` } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/Client.kt', old_string: 'class Client {}', new_string: 'class Client { val backoff = RetryBackoff(100) }' } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await row.find({ text: /↳ defined in another repo \(billing\) · found after 1 empty GitHub search$/ })).toBeDefined()
+  expect(await row.find({ text: /gh search code "retry delay" --owner acme/ })).toBeDefined()
+  expect(await row.find({ text: /gh billing:src\/billing\/RetryBackoff\.kt:1-40/ })).toBeDefined()
+  expect(await row.find({ text: /defines RetryBackoff, now used in src\/Client\.kt/ })).toBeDefined()
+  await row.unmount()
+
+  const band = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  expect(await band.find({ text: /jbcontext delivered: 1 found after empty GitHub searches · .*1 from another repo/ })).toBeDefined()
+  await band.unmount()
+})

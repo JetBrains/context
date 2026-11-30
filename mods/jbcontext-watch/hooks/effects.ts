@@ -9,6 +9,7 @@
 // every search that held it.
 
 import type {
+  CrossLevel,
   EffectCounts,
   HitFile,
   HitRange,
@@ -36,14 +37,18 @@ export function classifyCall(tool: string, args: unknown): CallRole | null {
   if (tool === 'Grep' || tool === 'Glob') return 'local'
   if (READ_TOOLS.has(tool)) return 'read'
   if (EDIT_TOOLS.has(tool)) return 'edit'
+  if (tool === 'WebFetch') return remoteRead(tool, args) !== null ? 'read' : null
   if (tool !== 'Bash') return null
   const command = (args as { command?: unknown } | null)?.command
   if (typeof command !== 'string') return null
+  if (isGithubSearch(command)) return 'local'
+  if (remoteRead(tool, args) !== null) return 'read'
   const first = commandSegments(command)[0]
   if (!first) return null
   const name = first[0]!.split('/').pop()!
   if (LOCAL_SEARCH_COMMANDS.has(name)) return 'local'
   if (name === 'git' && ['grep', 'ls-files'].includes(gitSub(first) ?? '')) return 'local'
+  if (shellEdits(command).length > 0) return 'edit'
   if (shellRead(command) !== null) return 'read'
   return null
 }
@@ -93,6 +98,107 @@ export function shellRead(command: string): { path: string; start: number; end: 
   return null
 }
 
+// ---------- GitHub ----------
+
+// A GitHub search: `gh search code|repos`, or `gh api search/...`.
+export function isGithubSearch(command: string): boolean {
+  return shellWords(command).some(words => {
+    if (words[0]!.split('/').pop() !== 'gh') return false
+    if (words[1] === 'search') return ['code', 'repos'].includes(words[2] ?? '')
+    return words[1] === 'api' && words.slice(2).some(word => /^\/?search\//.test(word))
+  })
+}
+
+export type RemoteRead = { key: string; path: string; start: number; end: number; isPartial: boolean }
+
+const WHOLE = Number.MAX_SAFE_INTEGER
+
+function githubKey(owner: string, repo: string): string {
+  return `github.com/${owner}/${repo.replace(/\.git$/, '')}`.toLowerCase()
+}
+
+function decode(path: string): string {
+  try {
+    return decodeURIComponent(path)
+  } catch {
+    return path
+  }
+}
+
+// A file of a GitHub repository read without a checkout: `gh api repos/o/r/contents/<path>`
+// (its lines when piped through `sed -n 'A,Bp'` or `head -n N`), or a WebFetch of its
+// `github.com/o/r/blob/<ref>/<path>` (`#L5-L9` its lines) or `raw.githubusercontent.com` URL.
+export function remoteRead(tool: string, args: unknown): RemoteRead | null {
+  const record = (args ?? {}) as Record<string, unknown>
+  if (tool === 'WebFetch') {
+    const url = typeof record.url === 'string' ? record.url : ''
+    const blob = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/[^/]+\/([^?#]+)(?:\?[^#]*)?(?:#L(\d+)(?:-L(\d+))?)?$/.exec(url)
+    if (blob) {
+      const start = blob[4] ? Number(blob[4]) : 1
+      return { key: githubKey(blob[1]!, blob[2]!), path: decode(blob[3]!), start, end: blob[4] ? Number(blob[5] ?? blob[4]) : WHOLE, isPartial: Boolean(blob[4]) }
+    }
+    const raw = /^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/[^/]+\/([^?#]+)/.exec(url)
+    return raw ? { key: githubKey(raw[1]!, raw[2]!), path: decode(raw[3]!), start: 1, end: WHOLE, isPartial: false } : null
+  }
+  if (tool !== 'Bash' || typeof record.command !== 'string') return null
+  const segments = shellWords(record.command)
+  const at = segments.findIndex(words => words[0]!.split('/').pop() === 'gh' && words[1] === 'api')
+  if (at < 0) return null
+  const target = segments[at]!.slice(2).map(word => /^\/?repos\/([^/]+)\/([^/]+)\/contents\/([^?]+)/.exec(word)).find(Boolean)
+  if (!target) return null
+  let start = 1
+  let end = WHOLE
+  for (const words of segments.slice(at + 1)) {
+    const name = words[0]!.split('/').pop()
+    const range = name === 'sed' && words.includes('-n') ? words.map(word => /^(\d+)(?:,(\d+))?p$/.exec(word)).find(Boolean) : null
+    if (range) {
+      start = Number(range[1])
+      end = Number(range[2] ?? range[1])
+    }
+    const head = name === 'head' ? words.map((word, i) => (word === '-n' ? words[i + 1] : /^-(\d+)$/.exec(word)?.[1])).find(Boolean) : null
+    if (head && /^\d+$/.test(head)) end = Math.min(end, start + Number(head) - 1)
+  }
+  return { key: githubKey(target[1]!, target[2]!), path: decode(target[3]!), start, end, isPartial: end !== WHOLE }
+}
+
+// The files a shell command edits in place (`sed -i`, `perl -i`/`-pi`), each with the line
+// its script names (`$. == 19`, sed's `19i\`, `5,9s/…/`) when it names one.
+export function shellEdits(command: string): { path: string; line: number | null }[] {
+  const out: { path: string; line: number | null }[] = []
+  for (const segment of shellWords(command)) {
+    const name = segment[0]!.split('/').pop()!
+    const args = segment.slice(1)
+    if (name === 'sed' && args.some(word => /^-[a-zA-Z]*i/.test(word) || word.startsWith('--in-place'))) {
+      const scripts: string[] = []
+      const files: string[] = []
+      for (let at = 0; at < args.length; at++) {
+        const word = args[at]!
+        if (word === '-e' || word === '--expression') scripts.push(args[++at] ?? '')
+        // BSD's `sed -i ''`: the empty backup suffix.
+        else if (word.startsWith('-') || word === '') continue
+        else if (scripts.length === 0 && !args.includes('-e')) scripts.push(word)
+        else files.push(word)
+      }
+      const line = scripts.map(script => /^\s*(\d+)(?:,\d+)?\s*[aicsd]/.exec(script)).find(Boolean)
+      for (const path of files) out.push({ path, line: line ? Number(line[1]) : null })
+    } else if (name === 'perl' && args.some(word => /^-[a-zA-Z]*i/.test(word))) {
+      let script = ''
+      const files: string[] = []
+      for (let at = 0; at < args.length; at++) {
+        const word = args[at]!
+        if (word.startsWith('-')) {
+          if (/^-[a-zA-Z]*e$/.test(word)) script = args[++at] ?? ''
+          continue
+        }
+        files.push(word)
+      }
+      const line = /\$\.\s*==\s*(\d+)/.exec(script)
+      for (const path of files) out.push({ path, line: line ? Number(line[1]) : null })
+    }
+  }
+  return out
+}
+
 // ---------- jbcontext search output ----------
 
 export type ParsedHit = {
@@ -103,6 +209,10 @@ export type ParsedHit = {
   lines: number
   isTruncated: boolean
   snippet: string[]
+  // The workspace repository the hit lies in, once the workspace has placed it.
+  inRepo?: string | null
+  // The repositoryId of a remote hit (`jbcontext search --git-remote-url`).
+  remote?: string | null
 }
 
 const NO_RESULTS = /^(?:No relevant results found|No results found)/m
@@ -190,7 +300,16 @@ export function groupHits(hits: ParsedHit[], repoKey: string | null): Omit<HitFi
     const repo = isThisRepo(hit.label, repoKey) ? null : hit.label
     const path = stripDot(hit.path)
     const key = `${repo ?? ''}|${path}`
-    const file = files.get(key) ?? { path, repo, ranges: [], snippet: [], use: null, rank: at + 1 }
+    const file = files.get(key) ?? {
+      path,
+      repo,
+      ranges: [],
+      snippet: [],
+      use: null,
+      rank: at + 1,
+      inRepo: hit.inRepo ?? null,
+      remote: repo !== null ? (hit.remote ?? null) : null,
+    }
     if (hit.start !== null && hit.lines > 0) {
       file.ranges.push({ start: hit.start, end: hit.start + hit.lines - 1, isTruncated: hit.isTruncated })
     }
@@ -200,7 +319,82 @@ export function groupHits(hits: ParsedHit[], repoKey: string | null): Omit<HitFi
     }
     files.set(key, file)
   }
-  return [...files.values()]
+  return [...files.values()].map(file => ({
+    ...file,
+    defines: definitions(file.snippet),
+  }))
+}
+
+// ---------- identifiers ----------
+
+const MAX_DEFINES = 10
+const MAX_EDIT_WORDS = 200
+const CODE_WORDS = new Set([
+  'abstract', 'async', 'await', 'boolean', 'break', 'case', 'catch', 'class', 'const', 'continue', 'data', 'default',
+  'def', 'elif', 'else', 'enum', 'error', 'export', 'extends', 'false', 'final', 'finally', 'from', 'func', 'function',
+  'implements', 'import', 'index', 'init', 'interface', 'item', 'items', 'key', 'keys', 'lambda', 'length', 'list',
+  'main', 'map', 'name', 'none', 'null', 'number', 'object', 'override', 'package', 'print', 'println', 'private',
+  'protected', 'public', 'result', 'return', 'self', 'setup', 'static', 'string', 'struct', 'super', 'switch', 'test',
+  'this', 'throw', 'throws', 'true', 'type', 'typeof', 'undefined', 'value', 'values', 'void', 'when', 'while', 'with',
+  'yield', 'tostring', 'hashcode', 'equals', 'val', 'var', 'let', 'fun', 'new', 'and', 'not', 'for', 'try',
+])
+
+// The identifiers in code: three characters or more, keywords and the commonest names left out.
+export function identifiers(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const match of text.matchAll(/[A-Za-z_][A-Za-z0-9_]{2,}/g)) {
+    if (!CODE_WORDS.has(match[0].toLowerCase())) out.add(match[0])
+  }
+  return out
+}
+
+// A name unlikely to turn up by chance: camelCase, PascalCase with two humps, or snake_case.
+export function isDistinctive(name: string): boolean {
+  return name.length >= 4 && (/[a-z0-9][A-Z]/.test(name) || /[A-Za-z0-9]_[A-Za-z]/.test(name))
+}
+
+const DEFINITION = [
+  /\b(?:class|interface|object|enum|struct|trait|record|protocol|typealias|type|fun|def|function|message|service|module)\s+([A-Za-z_][A-Za-z0-9_]*)/g,
+  /\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/g,
+]
+// A value declaration that opens its line; it defines something only as a constant (below).
+const VALUE_DEFINITION =
+  /^\s*(?:(?:export|private|internal|public|protected|static|final|override|const|readonly|lateinit)\s+)*(?:const|let|var|val)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]/g
+
+// The names a snippet defines, those distinctive enough to mean that one thing.
+export function definitions(lines: string[]): string[] {
+  const out = new Set<string>()
+  for (const line of lines) {
+    const names = DEFINITION.flatMap(pattern => [...line.matchAll(pattern)].map(match => match[1]!))
+    // A property or a local variable is not what the code elsewhere names: only a
+    // constant (`const val`, `export const`, UPPER_SNAKE) counts.
+    for (const match of line.matchAll(VALUE_DEFINITION)) {
+      const name = match[1]!
+      if (/\bconst\s+val\b|\bexport\b/.test(line) || /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(name)) names.push(name)
+    }
+    for (const name of names) {
+      if (CODE_WORDS.has(name.toLowerCase())) continue
+      if (isDistinctive(name) || (/^[A-Z]/.test(name) && name.length >= 5)) out.add(name)
+    }
+  }
+  return [...out].slice(0, MAX_DEFINES)
+}
+
+// Code with its comments taken out: `//` and `#` to the line's end, `/* */` blocks, and
+// lines a block comment continues (`* ...`).
+export function withoutComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .split('\n')
+    .map(line => (/^\s*\*/.test(line) ? '' : line.replace(/(^|\s)(?:\/\/|#).*$/, '$1')))
+    .join('\n')
+}
+
+// The identifiers an edit brings into a file's code: in its new text, outside comments,
+// and not in the file before.
+export function introducedWords(newText: string, oldText: string): string[] {
+  const old = identifiers(oldText)
+  return [...identifiers(withoutComments(newText))].filter(word => !old.has(word)).slice(0, MAX_EDIT_WORDS)
 }
 
 // ---------- local searches ----------
@@ -225,6 +419,10 @@ export function parseLocalOutcome(tool: string, args: unknown, text: string, isE
 
   if (code >= 2 || (FAILURE.test(body) && !/^\S+:\d+:/m.test(body))) return { outcome: 'failed', paths: [], patterns }
   if (/^No (?:files|matches) found/i.test(body) || body === '') return { outcome: 'empty', paths: [], patterns }
+  // GitHub's: `gh search` on a terminal, with `--json`, or `gh api search/...`.
+  if (/^no \w+ (?:results )?matched your search/i.test(body) || body === '[]' || /"total_count"\s*:\s*0\b/.test(body)) {
+    return { outcome: 'empty', paths: [], patterns }
+  }
   const command = typeof record.command === 'string' ? record.command : ''
   if (/\|\s*wc\s+-l\s*$/.test(command) && body === '0') return { outcome: 'empty', paths: [], patterns }
 
@@ -288,11 +486,37 @@ export function isMentioned(seen: readonly string[], path: string): boolean {
   return seen.some(one => one === path || one.endsWith(`/${path}`) || path.endsWith(`/${one}`))
 }
 
-// A local search's paths as the repository names them, a leading `cd` honoured.
-export function localPathsInRepo(paths: string[], command: string | null, root: string): string[] {
+// `a/b/../c` as `a/c`, `./` and doubled slashes dropped.
+export function normalizePath(path: string): string {
+  const out: string[] = []
+  for (const part of path.split('/')) {
+    if (part === '.' || (part === '' && out.length > 0)) continue
+    if (part === '..' && out.length > 0 && out[out.length - 1] !== '..' && out[out.length - 1] !== '') out.pop()
+    else out.push(part)
+  }
+  return out.join('/') || '/'
+}
+
+// The directory a shell command works in: its leading `cd`, against the shell's own
+// directory when relative, else the shell's directory; null when neither is known.
+export function commandDir(command: string | null, shellDir: string | null): string | null {
   const cd = command ? leadingCd(command) : null
+  if (cd === null) return shellDir
+  if (cd.startsWith('/')) return normalizePath(cd)
+  return shellDir ? normalizePath(`${shellDir}/${cd}`) : null
+}
+
+// A path a call named, made absolute against the directory it ran in when it is relative.
+export function absolutePath(path: string, dir: string | null): string {
+  return path.startsWith('/') || dir === null ? path : normalizePath(`${dir}/${stripDot(path)}`)
+}
+
+// A local search's paths as the repository names them, a leading `cd` and the shell's
+// directory honoured.
+export function localPathsInRepo(paths: string[], command: string | null, root: string, shellDir: string | null = null): string[] {
+  const dir = commandDir(command, shellDir)
   return paths
-    .map(path => (path.startsWith('/') || cd === null || !cd.startsWith('/') ? path : `${cd.replace(/\/+$/, '')}/${stripDot(path)}`))
+    .map(path => absolutePath(path, dir))
     .map(path => toRepoPath(path, root))
     .filter((path): path is string => path !== null)
 }
@@ -361,7 +585,7 @@ function sharesWord(a: Set<string>, b: Set<string>): boolean {
 // ---------- the ledger ----------
 
 export const EMPTY_WINDOW: LoopWindow = { empty: 0, nonEmpty: 0, patterns: [], steps: [] }
-export const EMPTY_LEDGER: JbLedger = { turn: 0, seq: 0, seen: [], windows: {}, searches: [] }
+export const EMPTY_LEDGER: JbLedger = { turn: 0, seq: 0, seen: [], windows: {}, searches: [], touched: [], firstEdit: null }
 
 const MAX_SEEN = 5_000
 const MAX_SEARCHES = 50
@@ -383,7 +607,17 @@ export type UseDetail =
 
 export type LedgerEvent =
   | { type: 'turn' }
-  | { type: 'search'; id: string; loop: string; doneSeq: number; query: string; hits: ParsedHit[]; repoKey: string | null }
+  | {
+      type: 'search'
+      id: string
+      loop: string
+      doneSeq: number
+      query: string
+      hits: ParsedHit[]
+      repoKey: string | null
+      // The workspace repository the session runs in; null in an umbrella above them all.
+      cwdRepo?: string | null
+    }
   | {
       type: 'local'
       loop: string
@@ -393,8 +627,25 @@ export type LedgerEvent =
       patterns: string[]
       id?: string | null
       label?: string
+      source?: 'github'
     }
-  | { type: 'use'; path: string; startSeq: number; doneSeq: number; detail: UseDetail; id?: string | null; tool?: string }
+  | {
+      type: 'use'
+      path: string
+      startSeq: number
+      doneSeq: number
+      detail: UseDetail
+      id?: string | null
+      tool?: string
+      // The workspace repository of the path, and for an edit the identifiers it brought in.
+      repo?: string | null
+      words?: string[]
+      // A remote repository's file (repositoryId) read without a checkout, and the lines
+      // the read printed: a remote hit comes without a snippet, so its definitions are
+      // taken from what Claude read of it.
+      remote?: string
+      lines?: string[]
+    }
 
 // The ledger after one event, and the ids of the searches whose effects may have changed.
 export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger; changed: string[] } {
@@ -402,7 +653,15 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
     case 'turn': {
       const turn = ledger.turn + 1
       return {
-        ledger: { ...ledger, turn, seen: [], windows: {}, searches: ledger.searches.filter(one => one.turn >= turn - 1) },
+        ledger: {
+          ...ledger,
+          turn,
+          seen: [],
+          windows: {},
+          searches: ledger.searches.filter(one => one.turn >= turn - 1),
+          touched: [],
+          firstEdit: null,
+        },
         changed: [],
       }
     }
@@ -424,6 +683,7 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
         window,
         hitCount: event.hits.length,
         uses: [],
+        home: event.cwdRepo ? [event.cwdRepo] : [...(ledger.touched ?? [])],
       }
       // A search that found nothing leaves the loop's empty greps to the next one.
       const windows = files.length > 0 ? { ...ledger.windows, [event.loop]: EMPTY_WINDOW } : ledger.windows
@@ -446,12 +706,20 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
         outcome: event.outcome,
         files: event.paths.length,
         sample: event.paths.slice(0, MAX_SAMPLE),
+        ...(event.source ? { source: event.source } : {}),
       }
-      const next: LoopWindow = {
+      // A GitHub search counts apart: it is no grep of this checkout.
+      const next: LoopWindow = event.source === 'github' ? {
+        ...window,
+        githubEmpty: (window.githubEmpty ?? 0) + (event.outcome === 'empty' ? 1 : 0),
+        githubFound: (window.githubFound ?? 0) + (event.outcome === 'found' ? 1 : 0),
+        steps: [...(window.steps ?? []), step].slice(-MAX_TRAIL_LOCALS),
+      } : {
         empty: window.empty + (event.outcome === 'empty' ? 1 : 0),
         nonEmpty: window.nonEmpty + (event.outcome === 'found' ? 1 : 0),
         patterns: [...window.patterns, ...event.patterns].slice(-MAX_PATTERNS),
         steps: [...(window.steps ?? []), step].slice(-MAX_TRAIL_LOCALS),
+        ...(window.githubEmpty !== undefined ? { githubEmpty: window.githubEmpty, githubFound: window.githubFound ?? 0 } : {}),
       }
       return {
         ledger: {
@@ -465,30 +733,77 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
     }
     case 'use': {
       const changed: string[] = []
+      const repo = event.repo ?? null
+      const isEdit = event.detail.kind === 'edit'
+      const firstEdit = ledger.firstEdit ?? (isEdit ? repo : null)
+      const isFirstEdit = firstEdit !== null && (ledger.firstEdit ?? null) === null
       const searches = ledger.searches.map(search => {
         if (search.doneSeq >= event.startSeq) return search
         let isChanged = false
         const steps: TrailUse[] = []
         const files = search.files.map(file => {
-          if (file.repo !== null || file.path !== event.path) return file
-          steps.push(trailUse(event, file))
-          const use = mergeUse(file.use, event.detail, file)
-          if (sameUse(use, file.use)) return file
-          isChanged = true
-          return { ...file, use }
+          let next = file
+          const isFile = event.remote
+            ? file.remote === event.remote && file.path === event.path
+            : file.repo === null && file.path === event.path
+          if (isFile) {
+            steps.push(trailUse(event, file))
+            const use = mergeUse(file.use, event.detail, file)
+            if (!sameUse(use, file.use)) next = { ...next, use }
+            const read = event.remote && event.lines ? definitions(event.lines.map(line => line.trim())) : []
+            const fresh = read.filter(name => !(file.defines ?? []).includes(name))
+            if (fresh.length > 0) next = { ...next, defines: [...(file.defines ?? []), ...fresh].slice(0, MAX_DEFINES * 3) }
+          }
+          const carried = isEdit ? carriedInto(next, repo, event) : null
+          if (carried) next = { ...next, carried }
+          if (next !== file) isChanged = true
+          return next
         })
-        // A use the badge already counts still goes on the trail.
-        if (steps.length === 0) return search
+        // A use the badge already counts still goes on the trail; a search with no home
+        // yet takes the turn's first edited repository as it.
+        const isHomed = isFirstEdit && search.turn === ledger.turn && (search.home ?? []).length === 0
+        if (steps.length === 0 && !isChanged && !isHomed) return search
         changed.push(search.id)
-        const uses = [...(search.uses ?? []), ...steps].slice(-MAX_TRAIL_USES)
-        return { ...search, files: isChanged ? files : search.files, uses }
+        const uses = steps.length > 0 ? [...(search.uses ?? []), ...steps].slice(-MAX_TRAIL_USES) : search.uses
+        // The home is fixed here, so a later turn's first edit never moves it.
+        const home = isHomed ? [firstEdit!] : search.home
+        return { ...search, files: isChanged ? files : search.files, uses, home }
       })
+      // Only the agent's own way into a repository makes it home: following a search's
+      // hit into another one does not.
+      const isHit = ledger.searches.some(
+        search => search.turn === ledger.turn && search.doneSeq < event.startSeq && search.files.some(file => file.repo === null && file.path === event.path),
+      )
+      const touched = ledger.touched ?? []
       return {
-        ledger: { ...ledger, seq: Math.max(ledger.seq, event.doneSeq), seen: addSeen(ledger.seen, [event.path]), searches },
+        ledger: {
+          ...ledger,
+          seq: Math.max(ledger.seq, event.doneSeq),
+          seen: event.remote ? ledger.seen : addSeen(ledger.seen, [event.path]),
+          searches,
+          touched: repo !== null && !isHit && !touched.includes(repo) ? [...touched, repo] : touched,
+          firstEdit,
+        },
         changed,
       }
     }
   }
+}
+
+// What an edit in another repository took from a hit: the names the hit defines that it
+// brought in; null when none, or when already noted.
+function carriedInto(
+  file: HitFile,
+  repo: string | null,
+  event: Extract<LedgerEvent, { type: 'use' }>,
+): HitFile['carried'] {
+  const words = event.words ?? []
+  if (words.length === 0 || repo === null) return null
+  if (!file.remote && (!file.inRepo || file.inRepo === repo)) return null
+  if (file.carried) return null
+  const brought = new Set(words)
+  const defined = (file.defines ?? []).filter(name => brought.has(name))
+  return defined.length > 0 ? { level: 'defined', words: defined, into: event.path } : null
 }
 
 function addSeen(seen: string[], paths: string[]): string[] {
@@ -509,6 +824,11 @@ function mergeUse(use: HitUse | null, detail: UseDetail, file: HitFile): HitUse 
   }
 }
 
+// A hit file's path as the trail shows it: a remote repository's prefixed by its name.
+function shownPath(file: Pick<HitFile, 'path' | 'remote' | 'inRepo'>): string {
+  return file.remote ? `${file.inRepo ?? file.remote}:${file.path}` : file.path
+}
+
 // A use as the trail shows it: what was read or changed, and the hit it fell on.
 function trailUse(event: Extract<LedgerEvent, { type: 'use' }>, file: HitFile): TrailUse {
   const { detail } = event
@@ -525,7 +845,7 @@ function trailUse(event: Extract<LedgerEvent, { type: 'use' }>, file: HitFile): 
     id: event.id ?? null,
     kind: detail.kind,
     tool: event.tool ?? (detail.kind === 'read' ? 'Read' : 'Edit'),
-    path: file.path,
+    path: shownPath(file),
     lines,
     rank: file.rank ?? 0,
     hit: range ? { start: range.start, end: range.end } : null,
@@ -564,6 +884,50 @@ export const NO_EFFECTS: SearchEffects = {
   exactLines: false,
   filesChanged: 0,
   usedFiles: 0,
+  cross: null,
+}
+
+const CROSS_ORDER: CrossLevel[] = ['read', 'defined', 'changed']
+
+export type CrossFile = { file: HitFile; repo: string; level: CrossLevel; words: string[]; into: string | null }
+
+// The search's files in another repository of the workspace than the ones the agent
+// worked in, each with the strongest way it helped; none while it has no home.
+export function crossFiles(search: SearchRecord): CrossFile[] {
+  const home = search.home ?? []
+  const missed = identifiers(
+    (search.window.steps ?? []).filter(step => step.outcome === 'empty').map(step => step.label).join(' '),
+  )
+  const out: CrossFile[] = []
+  for (const file of search.files) {
+    // A remote repository's file is always another repository's; a checkout's, once the
+    // search has a home it is not in.
+    if (!file.remote && (!file.inRepo || file.repo !== null || home.length === 0 || home.includes(file.inRepo))) continue
+    const isUsed = file.use !== null || Boolean(file.carried)
+    const grepped = isUsed ? (file.defines ?? []).filter(name => missed.has(name)) : []
+    const hit = (level: CrossLevel, words: string[] = [], into: string | null = null) =>
+      out.push({ file, repo: file.inRepo ?? file.remote!, level, words, into })
+    if (file.use?.edited) hit('changed')
+    else if (file.carried) hit('defined', file.carried.words, file.carried.into)
+    else if (grepped.length > 0) hit('defined', grepped)
+    else if (file.use?.read) hit('read')
+  }
+  return out
+}
+
+function strongestCross(files: CrossFile[]): SearchEffects['cross'] {
+  let best: CrossLevel | null = null
+  for (const one of files) if (best === null || CROSS_ORDER.indexOf(one.level) > CROSS_ORDER.indexOf(best)) best = one.level
+  if (best === null) return null
+  return { level: best, repos: [...new Set(files.filter(one => one.level === best).map(one => one.repo))] }
+}
+
+function mergeCross(a: SearchEffects['cross'], b: SearchEffects['cross']): SearchEffects['cross'] {
+  if (!a) return b ?? null
+  if (!b) return a
+  const order = CROSS_ORDER.indexOf(a.level) - CROSS_ORDER.indexOf(b.level)
+  if (order !== 0) return order > 0 ? a : b
+  return { level: a.level, repos: [...new Set([...a.repos, ...b.repos])] }
 }
 
 // What a search has achieved by now.
@@ -574,14 +938,17 @@ export function evaluate(search: SearchRecord): SearchEffects {
   const queryWords = tokens(search.query)
   const patternWords = tokens(window.patterns.join(' '))
   const isEmptyHunt = window.empty >= 2 || (window.empty >= 1 && sharesWord(queryWords, patternWords))
+  const githubEmpty = window.githubEmpty ?? 0
   return {
     afterEmpty: discovered.length > 0 && window.nonEmpty === 0 && isEmptyHunt ? window.empty : 0,
+    afterGithub: discovered.length > 0 && githubEmpty > 0 && (window.githubFound ?? 0) === 0 ? githubEmpty : 0,
     byMeaning:
       queryWords.size >= 2 &&
       discovered.some(file => !sharesWord(queryWords, tokens(`${file.path} ${file.snippet.join(' ')}`))),
     exactLines: used.some(file => file.use!.exact),
     filesChanged: used.filter(file => file.use!.edited).length,
     usedFiles: used.length,
+    cross: strongestCross(crossFiles(search)),
   }
 }
 
@@ -589,10 +956,12 @@ export function evaluate(search: SearchRecord): SearchEffects {
 export function mergeEffects(a: SearchEffects, b: SearchEffects): SearchEffects {
   return {
     afterEmpty: Math.max(a.afterEmpty, b.afterEmpty),
+    afterGithub: Math.max(a.afterGithub ?? 0, b.afterGithub ?? 0),
     byMeaning: a.byMeaning || b.byMeaning,
     exactLines: a.exactLines || b.exactLines,
     filesChanged: Math.max(a.filesChanged, b.filesChanged),
     usedFiles: Math.max(a.usedFiles, b.usedFiles),
+    cross: mergeCross(a.cross ?? null, b.cross ?? null),
   }
 }
 
@@ -604,6 +973,8 @@ export const ZERO_COUNTS: EffectCounts = {
   exactLines: 0,
   multiFile: 0,
   filesChanged: 0,
+  crossRepo: 0,
+  afterGithub: 0,
 }
 
 // What turning `before` into `after` adds to the counts: a search counts once per effect.
@@ -617,12 +988,14 @@ export function countDelta(before: SearchEffects, after: SearchEffects): EffectC
     exactLines: turnedOn(before.exactLines, after.exactLines),
     multiFile: turnedOn(before.filesChanged >= 2, after.filesChanged >= 2),
     filesChanged: Math.max(0, after.filesChanged - before.filesChanged),
+    crossRepo: turnedOn(Boolean(before.cross), Boolean(after.cross)),
+    afterGithub: turnedOn((before.afterGithub ?? 0) > 0, (after.afterGithub ?? 0) > 0),
   }
 }
 
 export function addCounts(a: EffectCounts, b: EffectCounts): EffectCounts {
   const out = { ...a }
-  for (const key of Object.keys(b) as (keyof EffectCounts)[]) out[key] = (a[key] ?? 0) + b[key]
+  for (const key of Object.keys(b) as (keyof EffectCounts)[]) out[key] = (a[key] ?? 0) + (b[key] ?? 0)
   return out
 }
 
@@ -685,13 +1058,20 @@ export function trailOf(search: SearchRecord): SearchTrail {
     fileCount: search.files.length,
     before: search.window.steps ?? [],
     uses: search.uses ?? [],
-    target: discovered[0]?.path ?? null,
+    target: discovered[0] ? shownPath(discovered[0]) : null,
     meaning:
       queryWords.size >= 2
         ? discovered
             .filter(file => !sharesWord(queryWords, tokens(`${file.path} ${file.snippet.join(' ')}`)))
-            .map(file => file.path)
+            .map(shownPath)
         : [],
+    cross: crossFiles(search).map(one => ({
+      path: shownPath(one.file),
+      repo: one.repo,
+      level: one.level,
+      words: one.words,
+      into: one.into,
+    })),
   }
 }
 
@@ -699,7 +1079,8 @@ export type TrailLine = {
   // `miss` an empty local search, `near` one that returned other files, `search`
   // the jbcontext call, `use` a read or edit of a hit, `meaning` a file found by
   // meaning.
-  kind: 'miss' | 'near' | 'search' | 'use' | 'meaning'
+  // `cross` a file of another repository that helped.
+  kind: 'miss' | 'near' | 'search' | 'use' | 'meaning' | 'cross'
   mark: string
   text: string
   note: string
@@ -748,18 +1129,38 @@ export function describeTrail(trail: SearchTrail): TrailLine[] {
   for (const path of trail.meaning) {
     out.push({ kind: 'meaning', mark: '≈', text: path, note: 'no word of the query in its path or snippet' })
   }
+  for (const one of trail.cross ?? []) {
+    const names = one.words.join(', ')
+    const note =
+      one.level === 'defined'
+        ? `defines ${names}${one.into ? `, now used in ${one.into}` : ', where searches for it came up empty'}`
+        : `${CROSS_TEXT[one.level]} (${one.repo})`
+    out.push({ kind: 'cross', mark: '⇄', text: one.path, note })
+  }
   return out
 }
 
 // ---------- text ----------
 
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? '' : 's'}`
+function plural(count: number, word: string, many = `${word}s`): string {
+  return `${count} ${count === 1 ? word : many}`
+}
+
+const CROSS_TEXT: Record<CrossLevel, string> = {
+  changed: 'changed in another repo',
+  defined: 'defined in another repo',
+  read: 'read in another repo',
+}
+
+function repoList(repos: string[]): string {
+  return repos.length <= 2 ? repos.join(', ') : `${repos.slice(0, 2).join(', ')} +${repos.length - 2}`
 }
 
 // The line under a search's row: what it achieved, or null when nothing yet.
 export function describeEffects(effects: SearchEffects): string | null {
   const parts: string[] = []
+  if (effects.cross) parts.push(`${CROSS_TEXT[effects.cross.level]} (${repoList(effects.cross.repos)})`)
+  if ((effects.afterGithub ?? 0) > 0) parts.push(`found after ${plural(effects.afterGithub!, 'empty GitHub search', 'empty GitHub searches')}`)
   if (effects.afterEmpty > 0) parts.push(`found after ${plural(effects.afterEmpty, 'empty grep')}`)
   if (effects.byMeaning) parts.push('found by meaning, not by name')
   if (effects.exactLines) parts.push('exact lines')
@@ -770,9 +1171,11 @@ export function describeEffects(effects: SearchEffects): string | null {
 // The band's line: what this turn's searches achieved, or null when nothing yet.
 export function describeTurnEffects(counts: EffectCounts): string | null {
   const parts: string[] = []
+  if ((counts.afterGithub ?? 0) > 0) parts.push(`${counts.afterGithub} found after empty GitHub searches`)
   if (counts.afterEmpty > 0) parts.push(`${counts.afterEmpty} found after empty greps`)
   if (counts.byMeaning > 0) parts.push(`${counts.byMeaning} found by meaning`)
   if (counts.exactLines > 0) parts.push(`${counts.exactLines} at the exact lines`)
   if (counts.multiFile > 0) parts.push(`${plural(counts.multiFile, 'search')} → several files changed`)
+  if ((counts.crossRepo ?? 0) > 0) parts.push(`${counts.crossRepo} from another repo`)
   return parts.length === 0 ? null : `jbcontext delivered: ${parts.join(' · ')}`
 }

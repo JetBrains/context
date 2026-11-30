@@ -108,7 +108,21 @@ export type HitFile = {
   use: HitUse | null
   // The place of its first hit in the search's results, from 1.
   rank?: number
+  // The workspace repository its path lies in (an umbrella's checkout), when known; for
+  // a remote hit, the remote repository's short name.
+  inRepo?: string | null
+  // A hit of `jbcontext search --git-remote-url` in a repository not checked out here:
+  // its repositoryId (`github.com/org/repo`); its files are read through `gh` or a URL.
+  remote?: string | null
+  // Names its snippet defines (`class X`, `fun X`, a constant...).
+  defines?: string[]
+  // The names it defines that an edit in another repository brought in since; `into`
+  // is the edited file.
+  carried?: { level: 'defined'; words: string[]; into: string } | null
 }
+
+// How a search's hit in another repository of the workspace helped, strongest first.
+export type CrossLevel = 'changed' | 'defined' | 'read'
 
 // One local search as the trail shows it: what was run, and what it gave.
 export type TrailLocal = {
@@ -117,6 +131,8 @@ export type TrailLocal = {
   // The command, or `Grep <pattern> <path>` for a tool.
   label: string
   outcome: 'empty' | 'found'
+  // `github` for a GitHub search (`gh search code|repos`, `gh api search/...`).
+  source?: 'github'
   // Files its output named, and the first few of them.
   files: number
   sample: string[]
@@ -150,10 +166,20 @@ export type SearchTrail = {
   target: string | null
   // The used files it found that share no word with the query.
   meaning: string[]
+  // Its files in another repository of the workspace that helped, and how.
+  cross?: { path: string; repo: string; level: CrossLevel; words: string[]; into: string | null }[]
 }
 
 // Local searches (grep, rg, find...) a loop ran since its last jbcontext search.
-export type LoopWindow = { empty: number; nonEmpty: number; patterns: string[]; steps?: TrailLocal[] }
+export type LoopWindow = {
+  empty: number
+  nonEmpty: number
+  patterns: string[]
+  steps?: TrailLocal[]
+  // GitHub searches, counted apart from the local ones.
+  githubEmpty?: number
+  githubFound?: number
+}
 
 export type SearchRecord = {
   // The search call's tool_use_id: the transcript row its badge goes under.
@@ -169,6 +195,9 @@ export type SearchRecord = {
   hitCount?: number
   // Reads and edits of its files since, oldest first.
   uses?: TrailUse[]
+  // The workspace repositories the agent worked in when it ran: the session's checkout,
+  // else those read or edited earlier this turn. Its hits in any other are cross-repo.
+  home?: string[]
 }
 
 // Every jbcontext search of the current and the previous main turn, and what the turn's
@@ -179,17 +208,25 @@ export type JbLedger = {
   seen: string[]
   windows: Record<string, LoopWindow>
   searches: SearchRecord[]
+  // The workspace repositories read or edited this turn other than through a search's hit,
+  // and the first one edited.
+  touched?: string[]
+  firstEdit?: string | null
 }
 
 // What one search achieved; each field only grows.
 export type SearchEffects = {
   // Empty local searches before it, when it found a used file they could not; 0 otherwise.
   afterEmpty: number
+  // Empty GitHub searches before it, likewise.
+  afterGithub?: number
   byMeaning: boolean
   exactLines: boolean
   // Distinct files of its hits edited since.
   filesChanged: number
   usedFiles: number
+  // Its strongest help from another repository of the workspace, and which ones.
+  cross?: { level: CrossLevel; repos: string[] } | null
 }
 
 export type EffectCounts = {
@@ -200,6 +237,10 @@ export type EffectCounts = {
   exactLines: number
   multiFile: number
   filesChanged: number
+  // Searches whose hits in another repository helped (absent from counts stored before it).
+  crossRepo: number
+  // Searches that found a used file after GitHub searches came up empty.
+  afterGithub: number
 }
 
 declare module 'claude-code' {

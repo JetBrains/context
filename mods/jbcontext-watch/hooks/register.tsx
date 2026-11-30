@@ -12,16 +12,37 @@ import {
   describeTrail,
   describeTurnEffects,
   diffBadges,
+  absolutePath,
+  commandDir,
+  shellEdits,
+  introducedWords,
+  isGithubSearch,
   isZero,
   localPathsInRepo,
   parseLocalOutcome,
   parseSearchOutput,
   reduce,
+  remoteRead,
   shellRead,
   toRepoPath,
   trailOf,
 } from './effects'
 import type { CallRole, LedgerEvent, StoredEffects, UseDetail } from './effects'
+import {
+  MAX_REPOS,
+  SCAN_SKIP,
+  SHARED_CONFIGS,
+  type Workspace,
+  type WorkspaceRepo,
+  baseName,
+  cleanDir,
+  declaredEntries,
+  placeHit,
+  placeRemoteHit,
+  remoteUrlOf,
+  repoOfPath,
+  urlName,
+} from './workspace'
 import {
   ago,
   claudeProjectDir,
@@ -125,6 +146,8 @@ let claudeHome = ''
 let tempHome = ''
 let cwd = ''
 let repoRoot = ''
+// The repositories `jbcontext search` covers from here, once discovered.
+let workspace: Workspace | null = null
 // The order calls start and finish in, so a read issued beside a search is not taken
 // for a use of its hits; carried on from the ledger after a reload.
 let seq = 0
@@ -555,7 +578,68 @@ async function finishSearch($: EngineInterface, startedAt: number, isError: bool
 type CallOutcome = { deny?: string; result?: unknown; text?: string; isError?: boolean }
 
 function root(): string {
-  return repoRoot || cwd
+  return workspace?.root || repoRoot || cwd
+}
+
+async function readJson($: EngineInterface, path: string): Promise<unknown> {
+  try {
+    return JSON.parse(await $.fs.read(path))
+  } catch {
+    return undefined
+  }
+}
+
+// The checkouts up to two levels below an umbrella folder, as `jbcontext` scans for them.
+async function scanCheckouts($: EngineInterface, base: string, dir = '', depth = 2): Promise<string[]> {
+  const found: string[] = []
+  const entries = await $.fs.list(dir === '' ? base : `${base}/${dir}`).catch(() => [])
+  for (const entry of entries) {
+    if (found.length >= MAX_REPOS) break
+    if (entry.kind !== 'dir' || entry.name.startsWith('.') || SCAN_SKIP.has(entry.name)) continue
+    const child = dir === '' ? entry.name : `${dir}/${entry.name}`
+    if (await $.fs.exists(`${base}/${child}/.git`).catch(() => false)) found.push(child)
+    else if (depth > 1) found.push(...(await scanCheckouts($, base, child, depth - 1)))
+  }
+  return found.slice(0, MAX_REPOS)
+}
+
+// The workspace `jbcontext search` covers from the session's directory: a personal or
+// shared `repositories` list at its root, else the checkout it is in, else the checkouts
+// below it.
+async function discoverWorkspace($: EngineInterface) {
+  try {
+    const git = (dir: string, args: string[]) => $.process.run(['git', '-C', dir, ...args], { cwd, timeoutMs: 5_000 })
+    const top = await git(cwd, ['rev-parse', '--show-toplevel'])
+    const checkout = top.exitCode === 0 && top.stdout.trim() !== '' ? top.stdout.trim() : null
+    const base = checkout ?? cwd
+    const personal = (await readJson($, `${appHome}/config.json`)) as { projects?: Record<string, unknown> } | undefined
+    let entries = declaredEntries(personal?.projects?.[base])
+    // The first shared config that exists is the one read, as the CLI selects it.
+    for (const name of entries === null ? SHARED_CONFIGS : []) {
+      const shared = await readJson($, `${base}/${name}`)
+      if (shared === undefined) continue
+      entries = declaredEntries(shared)
+      break
+    }
+    const listed = entries ?? (checkout ? [] : (await scanCheckouts($, base)).map(path => ({ path, url: null })))
+    const all = checkout ? [{ path: '', url: null }, ...listed] : listed
+    const repos: WorkspaceRepo[] = await Promise.all(
+      all.slice(0, MAX_REPOS).map(async entry => {
+        if (entry.path === null) return { name: urlName(entry.url!), dir: '', key: normalizeRepo(entry.url!), isLocal: false }
+        const dir = cleanDir(entry.path)
+        const at = dir === '' ? base : `${base}/${dir}`
+        const isLocal = dir === '' || (await $.fs.exists(at).catch(() => false))
+        const origin = entry.url ?? (isLocal ? await git(at, ['remote', 'get-url', 'origin']).then(run => (run.exitCode === 0 ? run.stdout : null)) : null)
+        return { name: baseName(dir === '' ? base : dir), dir, key: origin ? normalizeRepo(origin) : null, isLocal }
+      }),
+    )
+    const cwdDir = cwd.startsWith(`${base}/`) ? cwd.slice(base.length + 1) : ''
+    const next: Workspace = { root: base, cwdRepo: null, cwdDir, repos }
+    next.cwdRepo = checkout ? (repoOfPath(next, cwdDir || '.')?.name ?? null) : null
+    workspace = next
+  } catch {
+    // Without a workspace every hit is taken as this repository's, as before.
+  }
 }
 
 function readDetail(e: Record<string, unknown>, result: unknown): { path: string; detail: UseDetail } | null {
@@ -606,6 +690,27 @@ function editDetail(e: Record<string, unknown>, result: unknown): { path: string
   return { path, detail: { kind: 'edit', hunks, oldLines: olds.flatMap(old => old.split('\n')) } }
 }
 
+const MAX_REMOTE_LINES = 600
+
+// What a remote read printed: a shell command's own output, else the text the model read.
+function remoteText(tool: string, outcome: CallOutcome): string {
+  const stdout = (outcome.result as { stdout?: unknown } | undefined)?.stdout
+  if (tool === 'Bash' && typeof stdout === 'string') return stdout
+  return typeof outcome.text === 'string' ? outcome.text : ''
+}
+
+// The identifiers an edit brought into its file, for what it took from another repository.
+function editWords(e: Record<string, unknown>, result: unknown): string[] {
+  const texts = (keys: string[]) =>
+    [
+      ...keys.map(key => e[key]),
+      ...(Array.isArray(e.edits) ? e.edits.flatMap(edit => keys.map(key => (edit as Record<string, unknown>)?.[key])) : []),
+    ].filter((one): one is string => typeof one === 'string')
+  const original = (result as { originalFile?: unknown } | undefined)?.originalFile
+  const before = typeof original === 'string' ? original : texts(['old_string']).join('\n')
+  return introducedWords(texts(['new_string', 'content', 'new_source']).join('\n'), before)
+}
+
 // A local search as the trail names it: the shell command, or the tool and its pattern.
 function localLabel(tool: string, e: Record<string, unknown>): string {
   if (typeof e.command === 'string') return e.command
@@ -614,8 +719,26 @@ function localLabel(tool: string, e: Record<string, unknown>): string {
 }
 
 // Turns a finished call into a ledger event, or null when it says nothing about the effects.
-function effectEvent(role: CallRole, e: Record<string, unknown>, outcome: CallOutcome, startSeq: number, doneSeq: number, repoKey: string | null): LedgerEvent | null {
+// A directory relative to the workspace root; null outside it.
+function workspaceDir(dir: string | null): string | null {
+  if (dir === null) return null
+  const base = root()
+  if (dir === base) return ''
+  return dir.startsWith(`${base}/`) ? dir.slice(base.length + 1) : null
+}
+
+function effectEvent(
+  role: CallRole,
+  e: Record<string, unknown>,
+  outcome: CallOutcome,
+  startSeq: number,
+  doneSeq: number,
+  repoKey: string | null,
+  shellDir: string | null,
+): LedgerEvent | LedgerEvent[] | null {
   if ('deny' in outcome && outcome.deny !== undefined) return null
+  // Where the call ran: a Bash command's leading `cd`, else the shell's directory.
+  const dir = commandDir(typeof e.command === 'string' ? e.command : null, shellDir)
   const loop = typeof e.agentId === 'string' ? e.agentId : 'main'
   const text = typeof outcome.text === 'string' ? outcome.text : ''
   const tool = String(e.tool)
@@ -626,12 +749,15 @@ function effectEvent(role: CallRole, e: Record<string, unknown>, outcome: CallOu
     const output = tool === 'Bash' && outcome.isError !== true && typeof stdout === 'string' ? stdout : text
     const local = parseLocalOutcome(tool, e, output, outcome.isError === true)
     const command = typeof e.command === 'string' ? e.command : null
+    const isGithub = command !== null && isGithubSearch(command)
     return {
       type: 'local',
       loop,
       seq: doneSeq,
       outcome: local.outcome,
-      paths: localPathsInRepo(local.paths, command, root()),
+      // A GitHub search's results are no files of this checkout.
+      paths: isGithub ? [] : localPathsInRepo(local.paths, command, root(), shellDir),
+      ...(isGithub ? { source: 'github' as const } : {}),
       patterns: local.patterns,
       id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
       label: localLabel(tool, e),
@@ -641,29 +767,99 @@ function effectEvent(role: CallRole, e: Record<string, unknown>, outcome: CallOu
   if (role === 'search') {
     const parsed = parseSearchOutput(text)
     if (parsed === null || typeof e.tool_use_id !== 'string') return null
-    return { type: 'search', id: e.tool_use_id, loop, doneSeq, query: searchQuery(tool, e) ?? '', hits: parsed.hits, repoKey }
+    return {
+      type: 'search',
+      id: e.tool_use_id,
+      loop,
+      doneSeq,
+      query: searchQuery(tool, e) ?? '',
+      hits: parsed.hits.map(hit => {
+        const remote = tool === 'Bash' ? remoteUrlOf(String(e.command ?? '')) : null
+        return remote ? placeRemoteHit(hit, remote, workspace) : placeHit(hit, workspace, workspaceDir(dir) ?? undefined)
+      }),
+      repoKey,
+      cwdRepo: workspace?.cwdRepo ?? null,
+    }
+  }
+  // A shell command editing files in place: one edit per file, at the line its script names.
+  if (role === 'edit' && tool === 'Bash') {
+    const shellTool = String(e.command ?? '').trim().split(/\s+/).find(word => /^(?:sed|perl)$/.test(word.split('/').pop()!)) ?? 'Bash'
+    return shellEdits(String(e.command ?? '')).flatMap(({ path: named, line }): LedgerEvent[] => {
+      const path = toRepoPath(absolutePath(named, dir), root())
+      if (path === null) return []
+      return [
+        {
+          type: 'use',
+          path,
+          startSeq,
+          doneSeq,
+          detail: { kind: 'edit', hunks: line === null ? [] : [{ start: line, end: line }], oldLines: [] },
+          id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
+          tool: shellTool,
+          repo: repoOfPath(workspace, path)?.name ?? null,
+        },
+      ]
+    })
+  }
+  // A remote repository's file read through `gh api` or a GitHub URL.
+  const remote = role === 'read' ? remoteRead(tool, e) : null
+  if (remote) {
+    return {
+      type: 'use',
+      path: remote.path,
+      startSeq,
+      doneSeq,
+      detail: { kind: 'read', start: remote.start, end: remote.end, isPartial: remote.isPartial },
+      id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
+      tool: tool === 'Bash' ? 'gh' : tool,
+      remote: remote.key,
+      lines: remoteText(tool, outcome).split('\n').slice(0, MAX_REMOTE_LINES),
+    }
   }
   const use = role === 'read' ? readDetail(e, outcome.result) : editDetail(e, outcome.result)
   if (use === null) return null
-  const path = toRepoPath(use.path, root())
+  const path = toRepoPath(absolutePath(use.path, dir), root())
   if (path === null) return null
   const tool_ = tool === 'Bash' ? (String(e.command ?? '').trim().split(/\s+/)[0] ?? 'Bash') : tool
-  return { type: 'use', path, startSeq, doneSeq, detail: use.detail, id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null, tool: tool_ }
+  return {
+    type: 'use',
+    path,
+    startSeq,
+    doneSeq,
+    detail: use.detail,
+    id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
+    tool: tool_,
+    repo: repoOfPath(workspace, path)?.name ?? null,
+    words: role === 'edit' ? editWords(e, outcome.result) : undefined,
+  }
 }
 
-async function recordEffect($: EngineInterface, role: CallRole, e: Record<string, unknown>, outcome: CallOutcome, startSeq: number, doneSeq: number) {
+async function recordEffect(
+  $: EngineInterface,
+  role: CallRole,
+  e: Record<string, unknown>,
+  outcome: CallOutcome,
+  startSeq: number,
+  doneSeq: number,
+  shellDir: string | null,
+) {
   try {
     const current = await read($, view)
     const repoKey = current?.repoKey ?? null
-    const event = effectEvent(role, e, outcome, startSeq, doneSeq, repoKey)
-    if (event === null) return
+    const made = effectEvent(role, e, outcome, startSeq, doneSeq, repoKey, shellDir)
+    const events = made === null ? [] : Array.isArray(made) ? made : [made]
+    if (events.length === 0) return
     let changed: string[] = []
     let searched = false
     const ledger = await update($, ledgerState, value => {
-      const result = reduce(value ?? EMPTY_LEDGER, event)
-      changed = result.changed
-      searched = event.type === 'search'
-      return result.ledger
+      let next = value ?? EMPTY_LEDGER
+      for (const event of events) {
+        const result = reduce(next, event)
+        changed = [...changed, ...result.changed]
+        searched = searched || event.type === 'search'
+        next = result.ledger
+      }
+      return next
     })
     let delta: EffectCounts = { ...ZERO_COUNTS, searches: searched ? 1 : 0 }
     if (changed.length > 0 && ledger) {
@@ -713,7 +909,7 @@ async function recordTrails($: EngineInterface, ledger: JbLedger, badges: Record
   })
 }
 
-const TRAIL_COLOR = { miss: 'error', near: 'warning', search: 'claude', use: 'success', meaning: 'suggestion' } as const
+const TRAIL_COLOR = { miss: 'error', near: 'warning', search: 'claude', use: 'success', meaning: 'suggestion', cross: 'permission' } as const
 
 function clipQuery(query: string): string {
   return query.length > 48 ? `${query.slice(0, 47)}…` : query
@@ -762,6 +958,7 @@ export const register: Register = on => {
 
     void refreshStats($)
     void refreshStatus($)
+    void discoverWorkspace($)
     void refreshSavingsIfShown($)
     $.clock.every(STATS_POLL_MS, () => {
       void refreshStats($)
@@ -814,6 +1011,9 @@ export const register: Register = on => {
 
     const startSeq = ++seq
     const startedAt = await $.clock.now()
+    // The shell's directory as the call starts: Claude's `cd`s move it, and a search run
+    // from inside one checkout of an umbrella covers that checkout alone.
+    const shellDir = role !== null ? await $.session.cwd().catch(() => null) : null
     const label = kind === 'jbcontext' ? searchLabel(e.tool, e) : null
     if (label !== null) await patchTurn($, () => ({ searching: label }))
     if (touch === 'index') await patch($, () => ({ indexingSince: startedAt }))
@@ -831,7 +1031,7 @@ export const register: Register = on => {
         const doneSeq = ++seq
         const call = e as unknown as Record<string, unknown>
         const done = outcome
-        recording = recording.then(() => recordEffect($, role, call, done, startSeq, doneSeq))
+        recording = recording.then(() => recordEffect($, role, call, done, startSeq, doneSeq, shellDir))
       }
       if (kind !== null && !isRefused) {
         await patchTurn($, turn => ({
