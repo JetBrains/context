@@ -9,6 +9,7 @@
 // every search that held it.
 
 import type {
+  CrossLevel,
   EffectCounts,
   HitFile,
   HitRange,
@@ -44,6 +45,7 @@ export function classifyCall(tool: string, args: unknown): CallRole | null {
   const name = first[0]!.split('/').pop()!
   if (LOCAL_SEARCH_COMMANDS.has(name)) return 'local'
   if (name === 'git' && ['grep', 'ls-files'].includes(gitSub(first) ?? '')) return 'local'
+  if (shellEdits(command).length > 0) return 'edit'
   if (shellRead(command) !== null) return 'read'
   return null
 }
@@ -93,6 +95,44 @@ export function shellRead(command: string): { path: string; start: number; end: 
   return null
 }
 
+// The files a shell command edits in place (`sed -i`, `perl -i`/`-pi`), each with the line
+// its script names (`$. == 19`, sed's `19i\`, `5,9s/…/`) when it names one.
+export function shellEdits(command: string): { path: string; line: number | null }[] {
+  const out: { path: string; line: number | null }[] = []
+  for (const segment of shellWords(command)) {
+    const name = segment[0]!.split('/').pop()!
+    const args = segment.slice(1)
+    if (name === 'sed' && args.some(word => /^-[a-zA-Z]*i/.test(word) || word.startsWith('--in-place'))) {
+      const scripts: string[] = []
+      const files: string[] = []
+      for (let at = 0; at < args.length; at++) {
+        const word = args[at]!
+        if (word === '-e' || word === '--expression') scripts.push(args[++at] ?? '')
+        // BSD's `sed -i ''`: the empty backup suffix.
+        else if (word.startsWith('-') || word === '') continue
+        else if (scripts.length === 0 && !args.includes('-e')) scripts.push(word)
+        else files.push(word)
+      }
+      const line = scripts.map(script => /^\s*(\d+)(?:,\d+)?\s*[aicsd]/.exec(script)).find(Boolean)
+      for (const path of files) out.push({ path, line: line ? Number(line[1]) : null })
+    } else if (name === 'perl' && args.some(word => /^-[a-zA-Z]*i/.test(word))) {
+      let script = ''
+      const files: string[] = []
+      for (let at = 0; at < args.length; at++) {
+        const word = args[at]!
+        if (word.startsWith('-')) {
+          if (/^-[a-zA-Z]*e$/.test(word)) script = args[++at] ?? ''
+          continue
+        }
+        files.push(word)
+      }
+      const line = /\$\.\s*==\s*(\d+)/.exec(script)
+      for (const path of files) out.push({ path, line: line ? Number(line[1]) : null })
+    }
+  }
+  return out
+}
+
 // ---------- jbcontext search output ----------
 
 export type ParsedHit = {
@@ -103,6 +143,8 @@ export type ParsedHit = {
   lines: number
   isTruncated: boolean
   snippet: string[]
+  // The workspace repository the hit lies in, once the workspace has placed it.
+  inRepo?: string | null
 }
 
 const NO_RESULTS = /^(?:No relevant results found|No results found)/m
@@ -190,7 +232,7 @@ export function groupHits(hits: ParsedHit[], repoKey: string | null): Omit<HitFi
     const repo = isThisRepo(hit.label, repoKey) ? null : hit.label
     const path = stripDot(hit.path)
     const key = `${repo ?? ''}|${path}`
-    const file = files.get(key) ?? { path, repo, ranges: [], snippet: [], use: null, rank: at + 1 }
+    const file = files.get(key) ?? { path, repo, ranges: [], snippet: [], use: null, rank: at + 1, inRepo: hit.inRepo ?? null }
     if (hit.start !== null && hit.lines > 0) {
       file.ranges.push({ start: hit.start, end: hit.start + hit.lines - 1, isTruncated: hit.isTruncated })
     }
@@ -200,7 +242,82 @@ export function groupHits(hits: ParsedHit[], repoKey: string | null): Omit<HitFi
     }
     files.set(key, file)
   }
-  return [...files.values()]
+  return [...files.values()].map(file => ({
+    ...file,
+    defines: definitions(file.snippet),
+  }))
+}
+
+// ---------- identifiers ----------
+
+const MAX_DEFINES = 10
+const MAX_EDIT_WORDS = 200
+const CODE_WORDS = new Set([
+  'abstract', 'async', 'await', 'boolean', 'break', 'case', 'catch', 'class', 'const', 'continue', 'data', 'default',
+  'def', 'elif', 'else', 'enum', 'error', 'export', 'extends', 'false', 'final', 'finally', 'from', 'func', 'function',
+  'implements', 'import', 'index', 'init', 'interface', 'item', 'items', 'key', 'keys', 'lambda', 'length', 'list',
+  'main', 'map', 'name', 'none', 'null', 'number', 'object', 'override', 'package', 'print', 'println', 'private',
+  'protected', 'public', 'result', 'return', 'self', 'setup', 'static', 'string', 'struct', 'super', 'switch', 'test',
+  'this', 'throw', 'throws', 'true', 'type', 'typeof', 'undefined', 'value', 'values', 'void', 'when', 'while', 'with',
+  'yield', 'tostring', 'hashcode', 'equals', 'val', 'var', 'let', 'fun', 'new', 'and', 'not', 'for', 'try',
+])
+
+// The identifiers in code: three characters or more, keywords and the commonest names left out.
+export function identifiers(text: string): Set<string> {
+  const out = new Set<string>()
+  for (const match of text.matchAll(/[A-Za-z_][A-Za-z0-9_]{2,}/g)) {
+    if (!CODE_WORDS.has(match[0].toLowerCase())) out.add(match[0])
+  }
+  return out
+}
+
+// A name unlikely to turn up by chance: camelCase, PascalCase with two humps, or snake_case.
+export function isDistinctive(name: string): boolean {
+  return name.length >= 4 && (/[a-z0-9][A-Z]/.test(name) || /[A-Za-z0-9]_[A-Za-z]/.test(name))
+}
+
+const DEFINITION = [
+  /\b(?:class|interface|object|enum|struct|trait|record|protocol|typealias|type|fun|def|function|message|service|module)\s+([A-Za-z_][A-Za-z0-9_]*)/g,
+  /\bfunc\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/g,
+]
+// A value declaration that opens its line; it defines something only as a constant (below).
+const VALUE_DEFINITION =
+  /^\s*(?:(?:export|private|internal|public|protected|static|final|override|const|readonly|lateinit)\s+)*(?:const|let|var|val)\s+([A-Za-z_][A-Za-z0-9_]*)\s*[=:]/g
+
+// The names a snippet defines, those distinctive enough to mean that one thing.
+export function definitions(lines: string[]): string[] {
+  const out = new Set<string>()
+  for (const line of lines) {
+    const names = DEFINITION.flatMap(pattern => [...line.matchAll(pattern)].map(match => match[1]!))
+    // A property or a local variable is not what the code elsewhere names: only a
+    // constant (`const val`, `export const`, UPPER_SNAKE) counts.
+    for (const match of line.matchAll(VALUE_DEFINITION)) {
+      const name = match[1]!
+      if (/\bconst\s+val\b|\bexport\b/.test(line) || /^[A-Z][A-Z0-9]*_[A-Z0-9_]+$/.test(name)) names.push(name)
+    }
+    for (const name of names) {
+      if (CODE_WORDS.has(name.toLowerCase())) continue
+      if (isDistinctive(name) || (/^[A-Z]/.test(name) && name.length >= 5)) out.add(name)
+    }
+  }
+  return [...out].slice(0, MAX_DEFINES)
+}
+
+// Code with its comments taken out: `//` and `#` to the line's end, `/* */` blocks, and
+// lines a block comment continues (`* ...`).
+export function withoutComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .split('\n')
+    .map(line => (/^\s*\*/.test(line) ? '' : line.replace(/(^|\s)(?:\/\/|#).*$/, '$1')))
+    .join('\n')
+}
+
+// The identifiers an edit brings into a file's code: in its new text, outside comments,
+// and not in the file before.
+export function introducedWords(newText: string, oldText: string): string[] {
+  const old = identifiers(oldText)
+  return [...identifiers(withoutComments(newText))].filter(word => !old.has(word)).slice(0, MAX_EDIT_WORDS)
 }
 
 // ---------- local searches ----------
@@ -288,11 +405,37 @@ export function isMentioned(seen: readonly string[], path: string): boolean {
   return seen.some(one => one === path || one.endsWith(`/${path}`) || path.endsWith(`/${one}`))
 }
 
-// A local search's paths as the repository names them, a leading `cd` honoured.
-export function localPathsInRepo(paths: string[], command: string | null, root: string): string[] {
+// `a/b/../c` as `a/c`, `./` and doubled slashes dropped.
+export function normalizePath(path: string): string {
+  const out: string[] = []
+  for (const part of path.split('/')) {
+    if (part === '.' || (part === '' && out.length > 0)) continue
+    if (part === '..' && out.length > 0 && out[out.length - 1] !== '..' && out[out.length - 1] !== '') out.pop()
+    else out.push(part)
+  }
+  return out.join('/') || '/'
+}
+
+// The directory a shell command works in: its leading `cd`, against the shell's own
+// directory when relative, else the shell's directory; null when neither is known.
+export function commandDir(command: string | null, shellDir: string | null): string | null {
   const cd = command ? leadingCd(command) : null
+  if (cd === null) return shellDir
+  if (cd.startsWith('/')) return normalizePath(cd)
+  return shellDir ? normalizePath(`${shellDir}/${cd}`) : null
+}
+
+// A path a call named, made absolute against the directory it ran in when it is relative.
+export function absolutePath(path: string, dir: string | null): string {
+  return path.startsWith('/') || dir === null ? path : normalizePath(`${dir}/${stripDot(path)}`)
+}
+
+// A local search's paths as the repository names them, a leading `cd` and the shell's
+// directory honoured.
+export function localPathsInRepo(paths: string[], command: string | null, root: string, shellDir: string | null = null): string[] {
+  const dir = commandDir(command, shellDir)
   return paths
-    .map(path => (path.startsWith('/') || cd === null || !cd.startsWith('/') ? path : `${cd.replace(/\/+$/, '')}/${stripDot(path)}`))
+    .map(path => absolutePath(path, dir))
     .map(path => toRepoPath(path, root))
     .filter((path): path is string => path !== null)
 }
@@ -361,7 +504,7 @@ function sharesWord(a: Set<string>, b: Set<string>): boolean {
 // ---------- the ledger ----------
 
 export const EMPTY_WINDOW: LoopWindow = { empty: 0, nonEmpty: 0, patterns: [], steps: [] }
-export const EMPTY_LEDGER: JbLedger = { turn: 0, seq: 0, seen: [], windows: {}, searches: [] }
+export const EMPTY_LEDGER: JbLedger = { turn: 0, seq: 0, seen: [], windows: {}, searches: [], touched: [], firstEdit: null }
 
 const MAX_SEEN = 5_000
 const MAX_SEARCHES = 50
@@ -383,7 +526,17 @@ export type UseDetail =
 
 export type LedgerEvent =
   | { type: 'turn' }
-  | { type: 'search'; id: string; loop: string; doneSeq: number; query: string; hits: ParsedHit[]; repoKey: string | null }
+  | {
+      type: 'search'
+      id: string
+      loop: string
+      doneSeq: number
+      query: string
+      hits: ParsedHit[]
+      repoKey: string | null
+      // The workspace repository the session runs in; null in an umbrella above them all.
+      cwdRepo?: string | null
+    }
   | {
       type: 'local'
       loop: string
@@ -394,7 +547,18 @@ export type LedgerEvent =
       id?: string | null
       label?: string
     }
-  | { type: 'use'; path: string; startSeq: number; doneSeq: number; detail: UseDetail; id?: string | null; tool?: string }
+  | {
+      type: 'use'
+      path: string
+      startSeq: number
+      doneSeq: number
+      detail: UseDetail
+      id?: string | null
+      tool?: string
+      // The workspace repository of the path, and for an edit the identifiers it brought in.
+      repo?: string | null
+      words?: string[]
+    }
 
 // The ledger after one event, and the ids of the searches whose effects may have changed.
 export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger; changed: string[] } {
@@ -402,7 +566,15 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
     case 'turn': {
       const turn = ledger.turn + 1
       return {
-        ledger: { ...ledger, turn, seen: [], windows: {}, searches: ledger.searches.filter(one => one.turn >= turn - 1) },
+        ledger: {
+          ...ledger,
+          turn,
+          seen: [],
+          windows: {},
+          searches: ledger.searches.filter(one => one.turn >= turn - 1),
+          touched: [],
+          firstEdit: null,
+        },
         changed: [],
       }
     }
@@ -424,6 +596,7 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
         window,
         hitCount: event.hits.length,
         uses: [],
+        home: event.cwdRepo ? [event.cwdRepo] : [...(ledger.touched ?? [])],
       }
       // A search that found nothing leaves the loop's empty greps to the next one.
       const windows = files.length > 0 ? { ...ledger.windows, [event.loop]: EMPTY_WINDOW } : ledger.windows
@@ -465,30 +638,70 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
     }
     case 'use': {
       const changed: string[] = []
+      const repo = event.repo ?? null
+      const isEdit = event.detail.kind === 'edit'
+      const firstEdit = ledger.firstEdit ?? (isEdit ? repo : null)
+      const isFirstEdit = firstEdit !== null && (ledger.firstEdit ?? null) === null
       const searches = ledger.searches.map(search => {
         if (search.doneSeq >= event.startSeq) return search
         let isChanged = false
         const steps: TrailUse[] = []
         const files = search.files.map(file => {
-          if (file.repo !== null || file.path !== event.path) return file
-          steps.push(trailUse(event, file))
-          const use = mergeUse(file.use, event.detail, file)
-          if (sameUse(use, file.use)) return file
-          isChanged = true
-          return { ...file, use }
+          let next = file
+          if (file.repo === null && file.path === event.path) {
+            steps.push(trailUse(event, file))
+            const use = mergeUse(file.use, event.detail, file)
+            if (!sameUse(use, file.use)) next = { ...next, use }
+          }
+          const carried = isEdit ? carriedInto(next, repo, event) : null
+          if (carried) next = { ...next, carried }
+          if (next !== file) isChanged = true
+          return next
         })
-        // A use the badge already counts still goes on the trail.
-        if (steps.length === 0) return search
+        // A use the badge already counts still goes on the trail; a search with no home
+        // yet takes the turn's first edited repository as it.
+        const isHomed = isFirstEdit && search.turn === ledger.turn && (search.home ?? []).length === 0
+        if (steps.length === 0 && !isChanged && !isHomed) return search
         changed.push(search.id)
-        const uses = [...(search.uses ?? []), ...steps].slice(-MAX_TRAIL_USES)
-        return { ...search, files: isChanged ? files : search.files, uses }
+        const uses = steps.length > 0 ? [...(search.uses ?? []), ...steps].slice(-MAX_TRAIL_USES) : search.uses
+        // The home is fixed here, so a later turn's first edit never moves it.
+        const home = isHomed ? [firstEdit!] : search.home
+        return { ...search, files: isChanged ? files : search.files, uses, home }
       })
+      // Only the agent's own way into a repository makes it home: following a search's
+      // hit into another one does not.
+      const isHit = ledger.searches.some(
+        search => search.turn === ledger.turn && search.doneSeq < event.startSeq && search.files.some(file => file.repo === null && file.path === event.path),
+      )
+      const touched = ledger.touched ?? []
       return {
-        ledger: { ...ledger, seq: Math.max(ledger.seq, event.doneSeq), seen: addSeen(ledger.seen, [event.path]), searches },
+        ledger: {
+          ...ledger,
+          seq: Math.max(ledger.seq, event.doneSeq),
+          seen: addSeen(ledger.seen, [event.path]),
+          searches,
+          touched: repo !== null && !isHit && !touched.includes(repo) ? [...touched, repo] : touched,
+          firstEdit,
+        },
         changed,
       }
     }
   }
+}
+
+// What an edit in another repository took from a hit: the names the hit defines that it
+// brought in; null when none, or when already noted.
+function carriedInto(
+  file: HitFile,
+  repo: string | null,
+  event: Extract<LedgerEvent, { type: 'use' }>,
+): HitFile['carried'] {
+  const words = event.words ?? []
+  if (words.length === 0 || !file.inRepo || repo === null || file.inRepo === repo) return null
+  if (file.carried) return null
+  const brought = new Set(words)
+  const defined = (file.defines ?? []).filter(name => brought.has(name))
+  return defined.length > 0 ? { level: 'defined', words: defined, into: event.path } : null
 }
 
 function addSeen(seen: string[], paths: string[]): string[] {
@@ -564,6 +777,49 @@ export const NO_EFFECTS: SearchEffects = {
   exactLines: false,
   filesChanged: 0,
   usedFiles: 0,
+  cross: null,
+}
+
+const CROSS_ORDER: CrossLevel[] = ['read', 'defined', 'changed']
+
+export type CrossFile = { file: HitFile; repo: string; level: CrossLevel; words: string[]; into: string | null }
+
+// The search's files in another repository of the workspace than the ones the agent
+// worked in, each with the strongest way it helped; none while it has no home.
+export function crossFiles(search: SearchRecord): CrossFile[] {
+  const home = search.home ?? []
+  if (home.length === 0) return []
+  const missed = identifiers(
+    (search.window.steps ?? []).filter(step => step.outcome === 'empty').map(step => step.label).join(' '),
+  )
+  const out: CrossFile[] = []
+  for (const file of search.files) {
+    if (!file.inRepo || file.repo !== null || home.includes(file.inRepo)) continue
+    const isUsed = file.use !== null || Boolean(file.carried)
+    const grepped = isUsed ? (file.defines ?? []).filter(name => missed.has(name)) : []
+    const hit = (level: CrossLevel, words: string[] = [], into: string | null = null) =>
+      out.push({ file, repo: file.inRepo!, level, words, into })
+    if (file.use?.edited) hit('changed')
+    else if (file.carried) hit('defined', file.carried.words, file.carried.into)
+    else if (grepped.length > 0) hit('defined', grepped)
+    else if (file.use?.read) hit('read')
+  }
+  return out
+}
+
+function strongestCross(files: CrossFile[]): SearchEffects['cross'] {
+  let best: CrossLevel | null = null
+  for (const one of files) if (best === null || CROSS_ORDER.indexOf(one.level) > CROSS_ORDER.indexOf(best)) best = one.level
+  if (best === null) return null
+  return { level: best, repos: [...new Set(files.filter(one => one.level === best).map(one => one.repo))] }
+}
+
+function mergeCross(a: SearchEffects['cross'], b: SearchEffects['cross']): SearchEffects['cross'] {
+  if (!a) return b ?? null
+  if (!b) return a
+  const order = CROSS_ORDER.indexOf(a.level) - CROSS_ORDER.indexOf(b.level)
+  if (order !== 0) return order > 0 ? a : b
+  return { level: a.level, repos: [...new Set([...a.repos, ...b.repos])] }
 }
 
 // What a search has achieved by now.
@@ -582,6 +838,7 @@ export function evaluate(search: SearchRecord): SearchEffects {
     exactLines: used.some(file => file.use!.exact),
     filesChanged: used.filter(file => file.use!.edited).length,
     usedFiles: used.length,
+    cross: strongestCross(crossFiles(search)),
   }
 }
 
@@ -593,6 +850,7 @@ export function mergeEffects(a: SearchEffects, b: SearchEffects): SearchEffects 
     exactLines: a.exactLines || b.exactLines,
     filesChanged: Math.max(a.filesChanged, b.filesChanged),
     usedFiles: Math.max(a.usedFiles, b.usedFiles),
+    cross: mergeCross(a.cross ?? null, b.cross ?? null),
   }
 }
 
@@ -604,6 +862,7 @@ export const ZERO_COUNTS: EffectCounts = {
   exactLines: 0,
   multiFile: 0,
   filesChanged: 0,
+  crossRepo: 0,
 }
 
 // What turning `before` into `after` adds to the counts: a search counts once per effect.
@@ -617,12 +876,13 @@ export function countDelta(before: SearchEffects, after: SearchEffects): EffectC
     exactLines: turnedOn(before.exactLines, after.exactLines),
     multiFile: turnedOn(before.filesChanged >= 2, after.filesChanged >= 2),
     filesChanged: Math.max(0, after.filesChanged - before.filesChanged),
+    crossRepo: turnedOn(Boolean(before.cross), Boolean(after.cross)),
   }
 }
 
 export function addCounts(a: EffectCounts, b: EffectCounts): EffectCounts {
   const out = { ...a }
-  for (const key of Object.keys(b) as (keyof EffectCounts)[]) out[key] = (a[key] ?? 0) + b[key]
+  for (const key of Object.keys(b) as (keyof EffectCounts)[]) out[key] = (a[key] ?? 0) + (b[key] ?? 0)
   return out
 }
 
@@ -692,6 +952,13 @@ export function trailOf(search: SearchRecord): SearchTrail {
             .filter(file => !sharesWord(queryWords, tokens(`${file.path} ${file.snippet.join(' ')}`)))
             .map(file => file.path)
         : [],
+    cross: crossFiles(search).map(one => ({
+      path: one.file.path,
+      repo: one.repo,
+      level: one.level,
+      words: one.words,
+      into: one.into,
+    })),
   }
 }
 
@@ -699,7 +966,8 @@ export type TrailLine = {
   // `miss` an empty local search, `near` one that returned other files, `search`
   // the jbcontext call, `use` a read or edit of a hit, `meaning` a file found by
   // meaning.
-  kind: 'miss' | 'near' | 'search' | 'use' | 'meaning'
+  // `cross` a file of another repository that helped.
+  kind: 'miss' | 'near' | 'search' | 'use' | 'meaning' | 'cross'
   mark: string
   text: string
   note: string
@@ -748,6 +1016,14 @@ export function describeTrail(trail: SearchTrail): TrailLine[] {
   for (const path of trail.meaning) {
     out.push({ kind: 'meaning', mark: '≈', text: path, note: 'no word of the query in its path or snippet' })
   }
+  for (const one of trail.cross ?? []) {
+    const names = one.words.join(', ')
+    const note =
+      one.level === 'defined'
+        ? `defines ${names}${one.into ? `, now used in ${one.into}` : ', where greps came up empty'}`
+        : `${CROSS_TEXT[one.level]} (${one.repo})`
+    out.push({ kind: 'cross', mark: '⇄', text: one.path, note })
+  }
   return out
 }
 
@@ -757,9 +1033,20 @@ function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? '' : 's'}`
 }
 
+const CROSS_TEXT: Record<CrossLevel, string> = {
+  changed: 'changed in another repo',
+  defined: 'defined in another repo',
+  read: 'read in another repo',
+}
+
+function repoList(repos: string[]): string {
+  return repos.length <= 2 ? repos.join(', ') : `${repos.slice(0, 2).join(', ')} +${repos.length - 2}`
+}
+
 // The line under a search's row: what it achieved, or null when nothing yet.
 export function describeEffects(effects: SearchEffects): string | null {
   const parts: string[] = []
+  if (effects.cross) parts.push(`${CROSS_TEXT[effects.cross.level]} (${repoList(effects.cross.repos)})`)
   if (effects.afterEmpty > 0) parts.push(`found after ${plural(effects.afterEmpty, 'empty grep')}`)
   if (effects.byMeaning) parts.push('found by meaning, not by name')
   if (effects.exactLines) parts.push('exact lines')
@@ -774,5 +1061,6 @@ export function describeTurnEffects(counts: EffectCounts): string | null {
   if (counts.byMeaning > 0) parts.push(`${counts.byMeaning} found by meaning`)
   if (counts.exactLines > 0) parts.push(`${counts.exactLines} at the exact lines`)
   if (counts.multiFile > 0) parts.push(`${plural(counts.multiFile, 'search')} → several files changed`)
+  if ((counts.crossRepo ?? 0) > 0) parts.push(`${counts.crossRepo} from another repo`)
   return parts.length === 0 ? null : `jbcontext delivered: ${parts.join(' · ')}`
 }

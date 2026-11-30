@@ -108,7 +108,17 @@ export type HitFile = {
   use: HitUse | null
   // The place of its first hit in the search's results, from 1.
   rank?: number
+  // The workspace repository its path lies in (an umbrella's checkout), when known.
+  inRepo?: string | null
+  // Names its snippet defines (`class X`, `fun X`, a constant...).
+  defines?: string[]
+  // The names it defines that an edit in another repository brought in since; `into`
+  // is the edited file.
+  carried?: { level: 'defined'; words: string[]; into: string } | null
 }
+
+// How a search's hit in another repository of the workspace helped, strongest first.
+export type CrossLevel = 'changed' | 'defined' | 'read'
 
 // One local search as the trail shows it: what was run, and what it gave.
 export type TrailLocal = {
@@ -150,6 +160,8 @@ export type SearchTrail = {
   target: string | null
   // The used files it found that share no word with the query.
   meaning: string[]
+  // Its files in another repository of the workspace that helped, and how.
+  cross?: { path: string; repo: string; level: CrossLevel; words: string[]; into: string | null }[]
 }
 
 // Local searches (grep, rg, find...) a loop ran since its last jbcontext search.
@@ -169,6 +181,9 @@ export type SearchRecord = {
   hitCount?: number
   // Reads and edits of its files since, oldest first.
   uses?: TrailUse[]
+  // The workspace repositories the agent worked in when it ran: the session's checkout,
+  // else those read or edited earlier this turn. Its hits in any other are cross-repo.
+  home?: string[]
 }
 
 // Every jbcontext search of the current and the previous main turn, and what the turn's
@@ -179,6 +194,10 @@ export type JbLedger = {
   seen: string[]
   windows: Record<string, LoopWindow>
   searches: SearchRecord[]
+  // The workspace repositories read or edited this turn other than through a search's hit,
+  // and the first one edited.
+  touched?: string[]
+  firstEdit?: string | null
 }
 
 // What one search achieved; each field only grows.
@@ -190,6 +209,8 @@ export type SearchEffects = {
   // Distinct files of its hits edited since.
   filesChanged: number
   usedFiles: number
+  // Its strongest help from another repository of the workspace, and which ones.
+  cross?: { level: CrossLevel; repos: string[] } | null
 }
 
 export type EffectCounts = {
@@ -200,6 +221,8 @@ export type EffectCounts = {
   exactLines: number
   multiFile: number
   filesChanged: number
+  // Searches whose hits in another repository helped (absent from counts stored before it).
+  crossRepo: number
 }
 
 declare module 'claude-code' {
