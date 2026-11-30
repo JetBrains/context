@@ -2,46 +2,53 @@
 
 ## Semantic Code Search (jbcontext)
 
-`jbcontext search` is a semantic search CLI (Bash) over this repository's indexed code. It ranks code chunks by how
-close their content is in meaning to the query. It does not compute callers, implementations or a call graph.
+`jbcontext search` is a semantic search CLI (Bash) over this repository's indexed code. It ranks code chunks by
+meaning, not by links: it does not compute callers, implementations or a call graph.
+
+Default first move on a code-change task: chain one search into the grep or cat you were about to run, even when the
+repo has an AGENTS.md/CLAUDE.md or the issue names a file, class or symbol. Skip it only when prefetched jbcontext
+results for this task are already in context, or the task involves no code (git, builds, shell config, diff review).
 
 ```bash
-jbcontext search "<observed vs. expected behavior> <names from the issue>"
-jbcontext search -p <path> "<query>"  # <path> must be relative to the project root
-jbcontext search "<behavior> <Name>"; grep -rln "<Name>" .   # rides along with the grep/cat you were going to run
+jbcontext search "<observed vs expected behavior> <Name>"; grep -rln "<Name>" .
+jbcontext search -p <dir relative to project root> "<behavior only>"
 ```
 
-### Why it pays off even when the issue names the file
+Why: grep and cat follow links that start at a name. Many fixes also touch code with no link to it: a per-module or
+per-vendor copy of the same list or rule, a CI workflow or gradle convention script that sets the same value, a DTO,
+a resource template, or a config key read through DI. A search over the behavior reaches these by meaning, and chained
+it costs no extra turn. If the bundle shows only the named file and its tests, the fix is local; proceed.
 
-grep, cat and go-to-definition follow links that start at a name: the string, its imports, its calls, its base class.
-Part of many fixes has no such link to the named code:
-- a sibling implementation with no shared interface, e.g. a per-vendor copy of the same list or rule in another module
-- a CI workflow YAML or a gradle convention script that re-checks or sets the same value
-- a DTO serialized over the wire, a resource template, a config key read through DI or reflection
-None of these import, extend or call the named class, so no chain of grep or cat that starts from the issue's name
-reaches them. grep finds them only if you already know a string they share. A search over the issue's behavior can
-reach them, because it matches meaning, not links. "I already know the file" tells you where to start reading, not
-where the fix ends. Chained into the command you were going to run anyway, one search costs no extra turn. If its
-bundle shows only the named file and its tests, the fix is local and you can proceed.
+### Reading the bundle
+The whole output is about 100-140 lines (~1.5k tokens), smaller than one source file. Run it unpiped, without head,
+tail or grep, and read all of it: both the code snippets at the top and the numbered `File:` paths below them.
+- Snippets 1-5 are raw chunks of up to 750 chars. They are not deduplicated by file and they include tests.
+  - Several snippets from one file mean that file is dense with your behavior. Read it once, in full.
+  - A snippet cut with `...` lacks the class header, supertype, annotations, injected fields and constants. Before
+    editing a file, read the whole file rather than slicing around the snippet's line numbers.
+  - Snippets from `*Test*` or `testData/` show what is covered; the production class they exercise is the suspect.
+- Paths 6 and below have no preview, but they ranked for your behavior. Scan roughly entries 6-20 for non-test files:
+  sibling implementations, `*Parser`, `*Validator`, `*Config`, `*Dto`, `*Provider`, `.yml`, `*.gradle.kts`, `resources/`.
+- If entries 1-20 hold two or fewer production files, tests or fixtures crowded the ranking. Chain one scoped search
+  into your next command (`jbcontext search -p <module>/src/main "<behavior only>"`) dropping the over-matched symbol.
+- If none of snippets 1-3 contain the issue's literal domain word or error key, they may be a semantic neighbor;
+  verify with `grep -rli "<key word>" .` before working inside that package.
+- The bundle is a ranked sample: a listed file is a lead, and a missing one proves nothing.
 
-It has no use on tasks that do not involve code: git operations, running builds or tests, shell config, reviewing a
-given diff.
+### Next command: read suspects and triage bare paths in one call
+When entries 6-20 include plausible non-test files, cat your top 1-2 production suspects and triage 5-8 of those bare
+paths in the same Bash call. Small files print whole (a missing filter or dedup step has no literal to grep for);
+larger files print declarations and matching lines:
+```bash
+cat <suspect1> <suspect2>; for f in <path6> <path8> <path11>; do n=$(wc -l <"$f"); echo "== $f ${n}L"; if [ "$n" -le 60 ]; then cat "$f"; else grep -n -m 8 -iE "<term>|<Name>|class |object |interface |enum " "$f"; fi; done
+```
 
-### How to use it
-
-- Size of `jbcontext search` result bundle is bounded to at most 5 short code snippets up to 750 chars each, followed by compact one-line `File:` paths, capped at 50 results total and safe to read in full.
-- Piping it to `head` cuts off the bare `File:` paths, which is where the disconnected files show up.
-- The snippets often go to tests of the named class, because tests share its vocabulary. Run or extend those tests.
-  The new information is usually in the bare paths below them.
-- A bare path that is not Kotlin/Java source (`.github/workflows/*.yml`, `*.gradle.kts`, `resources/`, `*.api`, docs)
-  ranked for your behavior query because its text matches that behavior. For such paths in the top ~15, one command
-  settles it: `grep -n "<key literal from the issue>" <those paths>`. A hit means that file is part of the fix, or you
-  can see why it is not.
-- Bare paths in other modules that share the named code's domain noun (`*Config`, `*Dto`, a sibling `*Provider`):
-  open them and check whether they carry the same rule, constant or value.
-- A snippet ending in `...` is truncated. The rest of it is at that line of the file.
-- The bundle is a ranked sample. A listed file is a lead, and a missing one proves nothing.
-- Exhaustive lists are grep's job: every call site of a changed signature, every use of a literal or key.
-- A second search suits a separate sub-question, narrowed with `-p <path>` to a module the first bundle pointed at.
-- Before finishing, reread the bundle's paths. Tests of the named class passing says nothing about a workflow, a script
-  or a sibling module. Does any listed file hold a copy of the rule you just changed?
+### Acting on what you find
+- Parallel copies: when snippets or bare paths show siblings sharing a naming pattern (`*Allowlist`, `*Provider`,
+  per-vendor rules or lists), read all of them in parallel and apply the same fix to every copy that shares the defect.
+  `find . -name "*<Suffix>.*"` catches copies outside the top 50 chunks.
+- Delegated helpers: when a suspect delegates parsing, filtering, normalization or validation to a helper listed in the
+  bundle, read that helper instead of assuming its output is already clean or deduplicated.
+- Exhaustive lists are grep's job: every call site of a changed signature, every use of a shared constant or key.
+- `*Test` paths locate unit tests to inspect or extend. Run them only when the repo has a fast targeted test command;
+  never bootstrap a full monorepo build (such as jps-bootstrap) or poll build logs.
