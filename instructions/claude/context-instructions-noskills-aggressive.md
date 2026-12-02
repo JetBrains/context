@@ -2,63 +2,44 @@
 
 ## Semantic Code Search (jbcontext)
 
-You have access to `jbcontext search` for searching the codebase semantically.
-It finds code by meaning, not just keywords.
+`jbcontext search` is a semantic code search CLI (Bash) over this repository's indexed code. It ranks chunks by
+meaning, not by call graphs or symbol links. Results may already be in context as prefetched `Query:` blocks for this
+task, or come from running `jbcontext search` directly.
 
-### Usage
+### Extracting maximum information from search results
 
-```bash
-jbcontext search "<detailed and descriptive query>"
-jbcontext search -p <path> "<query>"  # <path> must be relative to the project root
-```
+Each result block (a prefetched `Query:` section or direct `jbcontext search` output) shows code snippets only for its
+top chunks, followed by bare `File:` paths with no preview. Entries are not deduplicated across chunks or queries:
 
-### Query Tips
+- **Repeated hits and cross-query consensus first:** A production file appearing across multiple `Query:` sections or
+  listed more than once (even only as bare `File:` paths) is the highest-confidence suspect.
+- **Mine bare `File:` paths, not just snippets:** Bare `File:` paths ranked semantically for the task and often hold
+  the exact file to edit when snippets are crowded by tests or callers. Scan all non-test bare paths across queries;
+  open repeated files plus the 1-3 whose path/name best matches the task alongside your top snippet files in one
+  parallel first batch.
+- **Avoid tiny re-read loops:** Snippets truncate (~750 chars with `...`) and often start mid-block without imports,
+  class headers, supertypes, or fields. Read suspect files in full once (or the full enclosing class/section for very
+  large files) instead of slicing around snippet line numbers.
+- **Anchor on bundle directories, modules, and `*Test*` paths:** When the exact file to edit is absent, recurring
+  directories and modules in the bundle pinpoint where the feature lives, and `*Test*` hits show expected behavior and
+  often name the production class under test (`FooTest` -> `Foo`). Scope `ls`, `rg`/`grep`, or `find` to those
+  directories/modules rather than scanning the whole repo.
+- **Treat the bundle as an entry-point sample, not an exhaustive list:** Multi-file fixes often also touch sibling
+  files in the hit directory/module, parallel implementations sharing the same pattern, or delegated helpers called by
+  a suspect. Check those siblings/helpers and use `rg`/`grep` for exhaustive call sites or references.
 
-- Be descriptive: "Where is a function that validates user email addresses" > "email"
-- Include context: "Find error handling middleware for HTTP requests with logging"
-- Specify what you're looking for: "React component that renders a modal dialog"
-
-### When to use
-
-`jbcontext search` is a **search tool for repositories**. Use it when you need to find something in the
-repo and don't know where to look.
-
-Skip it - go straight to the right tool - when:
-
-- the task names the exact file, class, or symbol (keyword grep is faster);
-- the relevant file is already open or identified;
-- the task doesn't involve locating code at all - git operations (rebase, merge, commit), running tests or builds,
-  shell/statusline/config setup, or reviewing a diff you already have.
-
-### MANDATORY: jbcontext-first bootstrap
-
-When code discovery *is* needed and no relevant file or subsystem is known yet, your first code-search action MUST be
-`jbcontext search` - do not open with `rg`/`grep`/`find` or git history. This mandate governs *how* you start searching,
-not whether every task needs a search.
-
-### How to use it
-
-- Start with `jbcontext search` before planning, editing, or exact search in unfamiliar code when you do not yet know
-  the right file, subsystem, implementation, or related test.
-- Use one focused natural-language query per search.
-- Do not start with grep, ripgrep, or find when the search problem is still semantic or exploratory.
-- Inspect the first relevant file or directory before issuing another broad semantic search.
-- Use another broad `jbcontext search` only if the local path stops being productive.
-- Once you know the relevant file, symbol, or directory, switch to direct file reads or exact search for local
-  inspection.
-- If you search again after finding a relevant area, narrow with `-p <path>`.
-
-### Examples
+### Running `jbcontext search` directly
 
 ```bash
-# Find code by its behavior
-jbcontext search "code that retries failed HTTP requests with exponential backoff"
-
-# Narrow to specific directory
-jbcontext search -p src/auth "Where is the code that verifies a JWT's signature and checks that it has not expired?"
-# Find related tests
-jbcontext search -p test "tests checking that unauthenticated requests are rejected by middleware"
-
-# Find documentation or specs
-jbcontext search "design doc describing how the authentication flow handles token refresh"
+jbcontext search "<detailed behavioral query>"
+jbcontext search -p <dir relative to project root> "<detailed behavioral query>"
 ```
+
+- **With prefetched results in context:** When they surface relevant production files or directories, read those files
+  immediately - do not repeat the same search. Run one targeted follow-up `jbcontext search` only if prefetched results
+  are off-target (wrong module/subsystem), crowded by tests/fixtures (drop the noisy symbol and scope with
+  `-p <module>/src/main`), or miss a second subsystem needed for the fix.
+- **Without prefetched results in context:** When code discovery is needed and no exact file or symbol is known, make
+  `jbcontext search` your first code-search move instead of `rg`, `grep`, `find`, or `git log`. Skip it when the task
+  names the exact file/symbol or involves no code discovery.
+- **Run unpiped:** Never pipe `jbcontext search` to `head`, `tail`, or `grep` - piping drops the bare `File:` paths.
