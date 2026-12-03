@@ -8,6 +8,8 @@ import {
   describeTrail,
   describeTurnEffects,
   diffBadges,
+  githubCovers,
+  githubSearchOf,
   isGithubSearch,
   parseLocalOutcome,
   parseSearchOutput,
@@ -16,7 +18,7 @@ import {
   trailOf,
 } from '../hooks/effects'
 import type { LedgerEvent, UseDetail } from '../hooks/effects'
-import { placeRemoteHit, remoteUrlOf } from '../hooks/workspace'
+import { placeHit, placeRemoteHit, projectPathOf, remoteUrlOf } from '../hooks/workspace'
 import type { Workspace } from '../hooks/workspace'
 import type { EffectCounts, JbLedger, SearchEffects } from '../types'
 
@@ -55,7 +57,7 @@ function remoteUse(path: string, startSeq: number, start = 1, end = 40): LedgerE
 }
 
 function github(outcome: 'empty' | 'found', seq: number, label = 'gh search code "retry delay" --owner acme'): LedgerEvent {
-  return { type: 'local', loop: 'main', seq, outcome, paths: [], patterns: [], label, source: 'github' }
+  return { type: 'local', loop: 'main', seq, outcome, paths: [], patterns: [], label, source: 'github', github: githubSearchOf(label)! }
 }
 
 function run(events: LedgerEvent[]) {
@@ -157,4 +159,63 @@ test('org-wide: a remote hit nobody read defines nothing (it has no snippet); on
     { type: 'use', path: 'src/Client.kt', startSeq: 13, doneSeq: 14, detail: { kind: 'edit', hunks: [], oldLines: [] }, repo: 'widgets', words: ['RetryBackoff'] },
   ])
   expect(describeEffects(read.badges.s!)).toBe('↳ defined in another repo (billing)')
+})
+
+test('a GitHub search: what it looked for, and where', () => {
+  expect(githubSearchOf('gh search code "retry delay" --owner acme')).toEqual({ query: 'retry delay', scope: { repos: [], owners: ['acme'] } })
+  expect(githubSearchOf('gh search code RetryBackoff -R Acme/Billing --language kotlin --limit 5 2>/dev/null')).toEqual({
+    query: 'RetryBackoff',
+    scope: { repos: ['acme/billing'], owners: [] },
+  })
+  expect(githubSearchOf('gh search code backoff repo:acme/billing org:other --json path')).toEqual({
+    query: 'backoff',
+    scope: { repos: ['acme/billing'], owners: ['other'] },
+  })
+  expect(githubSearchOf('gh api "search/code?q=retry+delay+org%3Aacme" | jq .total_count')).toEqual({ query: 'retry delay', scope: { repos: [], owners: ['acme'] } })
+  expect(githubSearchOf("gh api -X GET search/code -f q='retry user:acme'")).toEqual({ query: 'retry', scope: { repos: [], owners: ['acme'] } })
+  // None named: all of GitHub.
+  expect(githubSearchOf('gh search code "retry delay"')?.scope).toBe(null)
+  expect(githubCovers(null, 'github.com/acme/billing')).toBe(true)
+  expect(githubCovers({ repos: [], owners: ['acme'] }, 'github.com/acme/billing')).toBe(true)
+  expect(githubCovers({ repos: ['acme/billing'], owners: [] }, 'github.com/acme/widgets')).toBe(false)
+  expect(githubCovers({ repos: [], owners: ['acme'] }, null)).toBe(false)
+  expect(projectPathOf('jbcontext search --project-path "../billing" "q"')).toBe('../billing')
+  expect(projectPathOf('jbcontext search --project-path=../billing "q"')).toBe('../billing')
+})
+
+test('found after empty GitHub searches only where they looked, and for one alone only on the same subject', () => {
+  const badge = (events: LedgerEvent[]) => run(events).badges.s?.afterGithub ?? 0
+  const read = remoteUse('src/billing/RetryBackoff.kt', 11)
+  expect(badge([github('empty', 1, 'gh search code "retry delay" --owner other-org'), remoteSearch('s', 10), read])).toBe(0)
+  expect(badge([github('empty', 1, 'gh search code "retry delay" --repo acme/widgets'), remoteSearch('s', 10), read])).toBe(0)
+  expect(badge([github('empty', 1, 'gh search code "retry delay" --repo acme/billing'), remoteSearch('s', 10), read])).toBe(1)
+  expect(badge([github('empty', 1, 'gh search code "retry delay"'), remoteSearch('s', 10), read])).toBe(1)
+  // One empty search on another subject is no hunt for the file; two are.
+  expect(badge([github('empty', 1, 'gh search code "oauth token" --owner acme'), remoteSearch('s', 10), read])).toBe(0)
+  expect(badge([github('empty', 1, 'gh search code oauth --owner acme'), github('empty', 2, 'gh search code token --owner acme'), remoteSearch('s', 10), read])).toBe(2)
+  // A search elsewhere that found something does not count against it.
+  expect(badge([github('found', 1, 'gh search code retry --owner other'), github('empty', 2), remoteSearch('s', 10), read])).toBe(1)
+  // A local hit: the session's repository is what the search must have covered.
+  const hits = parseSearchOutput('1. File: src/Charge.kt\nContent:\n    12| class Charge(val amount: Long) {')!.hits
+  const local: LedgerEvent = { type: 'search', id: 's', loop: 'main', doneSeq: 10, query: 'retry delay of a charge', hits, repoKey: 'github.com/acme/widgets' }
+  const localRead: LedgerEvent = { type: 'use', path: 'src/Charge.kt', startSeq: 11, doneSeq: 12, detail: { kind: 'read', start: 1, end: 40, isPartial: true }, tool: 'Read' }
+  expect(badge([github('empty', 1, 'gh search code "retry delay" --owner other-org'), local, localRead])).toBe(0)
+  expect(badge([github('empty', 1, 'gh search code "retry delay" --owner acme'), local, localRead])).toBe(1)
+})
+
+test('a URL-only repository of the umbrella: its hit read through GitHub is read in another repo', () => {
+  const umbrella: Workspace = {
+    root: '/u',
+    cwdRepo: null,
+    cwdDir: '',
+    repos: [
+      { name: 'widgets', dir: 'widgets', key: 'github.com/acme/widgets', isLocal: true },
+      { name: 'billing', dir: '', key: 'github.com/acme/billing', isLocal: false },
+    ],
+  }
+  const output = '1. billing: File: src/billing/RetryBackoff.kt\n  Content:\n      3| class RetryBackoff(private val baseDelayMs: Long) {'
+  const hits = parseSearchOutput(output)!.hits.map(hit => placeHit(hit, umbrella))
+  const search: LedgerEvent = { type: 'search', id: 's', loop: 'main', doneSeq: 10, query: 'retry delay', hits, repoKey: null, cwdRepo: null }
+  const { badges } = run([search, remoteUse('src/billing/RetryBackoff.kt', 11)])
+  expect(describeEffects(badges.s!)).toMatch(/^↳ read in another repo \(billing\)/)
 })

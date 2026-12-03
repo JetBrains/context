@@ -11,6 +11,8 @@
 import type {
   CrossLevel,
   EffectCounts,
+  GithubScope,
+  GithubSearch,
   HitFile,
   HitRange,
   HitUse,
@@ -107,6 +109,74 @@ export function isGithubSearch(command: string): boolean {
     if (words[1] === 'search') return ['code', 'repos'].includes(words[2] ?? '')
     return words[1] === 'api' && words.slice(2).some(word => /^\/?search\//.test(word))
   })
+}
+
+// The flags of `gh search code|repos` that take a value, which is no query word.
+const GH_VALUE_FLAGS = new Set([
+  '--extension', '--filename', '--jq', '-q', '--json', '--language', '--limit', '-L', '--match', '--size', '--template', '-t',
+  '--sort', '--order', '--topic', '--visibility', '--stars', '--forks', '--created', '--updated', '--license', '--followers',
+  '--good-first-issues', '--help-wanted-issues', '--number-topics', '--include-forks',
+])
+
+// What a GitHub search looked for, and where: its repositories (`owner/name`) and owners
+// from `--repo`/`-R`, `--owner` and the `repo:`, `org:`, `user:` qualifiers; scope null
+// when it named none, a search of all of GitHub.
+export function githubSearchOf(command: string): GithubSearch | null {
+  for (const words of shellWords(command)) {
+    if (words[0]!.split('/').pop() !== 'gh') continue
+    if (words[1] === 'search' && ['code', 'repos'].includes(words[2] ?? '')) return githubTerms(words.slice(3), true)
+    if (words[1] !== 'api') continue
+    const args = words.slice(2)
+    const endpoint = args.find(word => /^\/?search\//.test(word))
+    if (endpoint === undefined) continue
+    const fromUrl = /[?&]q=([^&]*)/.exec(endpoint)?.[1]
+    // `-f q='…'` comes as the words `q=` and its quoted value.
+    const fromField = args
+      .map((word, at) => (/^(?:-[fF]|--field|--raw-field)$/.test(word) ? (args[at + 1] === 'q=' ? `q=${args[at + 2] ?? ''}` : args[at + 1]) : undefined))
+      .find(value => value?.startsWith('q='))
+    const query = fromUrl !== undefined ? decode(fromUrl.replace(/\+/g, ' ')) : (fromField?.slice(2) ?? '')
+    return githubTerms(query.split(/\s+/), false)
+  }
+  return null
+}
+
+function githubTerms(terms: string[], hasFlags: boolean): GithubSearch {
+  const repos: string[] = []
+  const owners: string[] = []
+  const words: string[] = []
+  for (let at = 0; at < terms.length; at++) {
+    const term = terms[at]!
+    if (term === '') continue
+    if (hasFlags && term.startsWith('-')) {
+      const [flag, inline] = term.split(/=(.*)/s) as [string, string | undefined]
+      const value = inline ?? (flag === '--repo' || flag === '-R' || flag === '--owner' || GH_VALUE_FLAGS.has(flag) ? terms[++at] : undefined)
+      if (value === undefined) continue
+      if (flag === '--repo' || flag === '-R') repos.push(...value.split(','))
+      else if (flag === '--owner') owners.push(...value.split(','))
+      continue
+    }
+    // A redirection (`2>/dev/null`) is no query word.
+    if (hasFlags && /^\d*[<>]/.test(term)) continue
+    const qualifier = /^(repo|org|user|[a-z-]+):(.+)$/i.exec(term)
+    if (qualifier) {
+      const kind = qualifier[1]!.toLowerCase()
+      if (kind === 'repo') repos.push(qualifier[2]!)
+      else if (kind === 'org' || kind === 'user') owners.push(qualifier[2]!)
+      continue
+    }
+    words.push(term)
+  }
+  const clean = (list: string[]) => [...new Set(list.map(one => one.trim().toLowerCase().replace(/\.git$/, '')).filter(Boolean))]
+  const scope = repos.length > 0 || owners.length > 0 ? { repos: clean(repos), owners: clean(owners) } : null
+  return { query: words.join(' '), scope }
+}
+
+// Whether a GitHub search's scope covers a repository (its repositoryId, `host/owner/name`).
+export function githubCovers(scope: GithubScope, key: string | null | undefined): boolean {
+  if (scope === null) return true
+  if (!key) return false
+  const [owner, name] = key.toLowerCase().split('/').slice(-2)
+  return scope.repos.includes(`${owner}/${name}`) || scope.owners.includes(owner!)
 }
 
 export type RemoteRead = { key: string; path: string; start: number; end: number; isPartial: boolean }
@@ -213,6 +283,8 @@ export type ParsedHit = {
   inRepo?: string | null
   // The repositoryId of a remote hit (`jbcontext search --git-remote-url`).
   remote?: string | null
+  // The repositoryId of the repository it lies in, when the workspace knows it.
+  key?: string | null
 }
 
 const NO_RESULTS = /^(?:No relevant results found|No results found)/m
@@ -309,6 +381,7 @@ export function groupHits(hits: ParsedHit[], repoKey: string | null): Omit<HitFi
       rank: at + 1,
       inRepo: hit.inRepo ?? null,
       remote: repo !== null ? (hit.remote ?? null) : null,
+      key: hit.key ?? (repo === null ? repoKey : (hit.remote ?? null)),
     }
     if (hit.start !== null && hit.lines > 0) {
       file.ranges.push({ start: hit.start, end: hit.start + hit.lines - 1, isTruncated: hit.isTruncated })
@@ -431,10 +504,18 @@ export function parseLocalOutcome(tool: string, args: unknown, text: string, isE
     if (paths.length >= MAX_LOCAL_PATHS) break
     const trimmed = line.trim()
     const withLine = /^(\S+?):\d+(?:[:-]|$)/.exec(trimmed)
+    // `path:text`, as rg and grep -r print a match without -n (rg's default off a terminal).
+    const withText = withLine ? null : /^([^\s:]+):/.exec(trimmed)
     if (withLine) paths.push(withLine[1]!)
-    else if (/^[^\s:]+$/.test(trimmed) && (trimmed.includes('/') || /\.\w{1,8}$/.test(trimmed))) paths.push(trimmed)
+    else if (withText && isFileLike(withText[1]!)) paths.push(withText[1]!)
+    else if (/^[^\s:]+$/.test(trimmed) && isFileLike(trimmed)) paths.push(trimmed)
   }
   return { outcome: 'found', paths: [...new Set(paths)], patterns }
+}
+
+// A word that names a file: a path or a name with an extension.
+function isFileLike(word: string): boolean {
+  return word.includes('/') || /\.\w{1,8}$/.test(word)
 }
 
 const VALUE_FLAGS = new Set(['-A', '-B', '-C', '-m', '-g', '-t', '-T', '--glob', '--type', '--max-count', '-f', '--include', '--exclude', '--context', '-d', '--max-depth'])
@@ -590,6 +671,7 @@ export const EMPTY_LEDGER: JbLedger = { turn: 0, seq: 0, seen: [], windows: {}, 
 const MAX_SEEN = 5_000
 const MAX_SEARCHES = 50
 const MAX_PATTERNS = 20
+const MAX_GITHUB = 20
 // What a trail keeps: the local searches before a search, and the uses after it.
 const MAX_TRAIL_LOCALS = 6
 const MAX_TRAIL_USES = 8
@@ -628,6 +710,8 @@ export type LedgerEvent =
       id?: string | null
       label?: string
       source?: 'github'
+      // A GitHub search's query and scope.
+      github?: GithubSearch
     }
   | {
       type: 'use'
@@ -711,15 +795,14 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
       // A GitHub search counts apart: it is no grep of this checkout.
       const next: LoopWindow = event.source === 'github' ? {
         ...window,
-        githubEmpty: (window.githubEmpty ?? 0) + (event.outcome === 'empty' ? 1 : 0),
-        githubFound: (window.githubFound ?? 0) + (event.outcome === 'found' ? 1 : 0),
+        github: [...(window.github ?? []), { ...(event.github ?? { query: '', scope: null }), outcome: event.outcome }].slice(-MAX_GITHUB),
         steps: [...(window.steps ?? []), step].slice(-MAX_TRAIL_LOCALS),
       } : {
         empty: window.empty + (event.outcome === 'empty' ? 1 : 0),
         nonEmpty: window.nonEmpty + (event.outcome === 'found' ? 1 : 0),
         patterns: [...window.patterns, ...event.patterns].slice(-MAX_PATTERNS),
         steps: [...(window.steps ?? []), step].slice(-MAX_TRAIL_LOCALS),
-        ...(window.githubEmpty !== undefined ? { githubEmpty: window.githubEmpty, githubFound: window.githubFound ?? 0 } : {}),
+        ...(window.github ? { github: window.github } : {}),
       }
       return {
         ledger: {
@@ -930,6 +1013,17 @@ function mergeCross(a: SearchEffects['cross'], b: SearchEffects['cross']): Searc
   return { level: a.level, repos: [...new Set([...a.repos, ...b.repos])] }
 }
 
+// The empty GitHub searches before a search that looked where a file of it lies, when
+// none there found anything and they look like a hunt for it: two or more, or one sharing
+// a word with the query, as for greps; 0 otherwise.
+function emptyGithubBefore(file: HitFile, window: LoopWindow, queryWords: Set<string>): number {
+  const covering = (window.github ?? []).filter(one => githubCovers(one.scope, file.key))
+  if (covering.some(one => one.outcome === 'found')) return 0
+  const empty = covering.filter(one => one.outcome === 'empty')
+  const isHunt = empty.length >= 2 || (empty.length === 1 && sharesWord(queryWords, tokens(empty[0]!.query)))
+  return isHunt ? empty.length : 0
+}
+
 // What a search has achieved by now.
 export function evaluate(search: SearchRecord): SearchEffects {
   const used = search.files.filter(file => file.use !== null)
@@ -938,10 +1032,9 @@ export function evaluate(search: SearchRecord): SearchEffects {
   const queryWords = tokens(search.query)
   const patternWords = tokens(window.patterns.join(' '))
   const isEmptyHunt = window.empty >= 2 || (window.empty >= 1 && sharesWord(queryWords, patternWords))
-  const githubEmpty = window.githubEmpty ?? 0
   return {
     afterEmpty: discovered.length > 0 && window.nonEmpty === 0 && isEmptyHunt ? window.empty : 0,
-    afterGithub: discovered.length > 0 && githubEmpty > 0 && (window.githubFound ?? 0) === 0 ? githubEmpty : 0,
+    afterGithub: Math.max(0, ...discovered.map(file => emptyGithubBefore(file, window, queryWords))),
     byMeaning:
       queryWords.size >= 2 &&
       discovered.some(file => !sharesWord(queryWords, tokens(`${file.path} ${file.snippet.join(' ')}`))),

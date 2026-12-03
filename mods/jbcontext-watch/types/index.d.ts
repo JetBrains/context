@@ -97,6 +97,8 @@ export type HitFile = {
   path: string
   // The repository label of a multi-repo hit that is not this repository; null for this one.
   repo: string | null
+  // Its repository's id (`host/owner/name`) when known, for the scope of GitHub searches.
+  key?: string | null
   // Empty for a hit listed by name alone.
   ranges: HitRange[]
   // The snippet's lines, trimmed, those of 8 characters or more.
@@ -176,10 +178,15 @@ export type LoopWindow = {
   nonEmpty: number
   patterns: string[]
   steps?: TrailLocal[]
-  // GitHub searches, counted apart from the local ones.
-  githubEmpty?: number
-  githubFound?: number
+  // GitHub searches, apart from the local ones: what each looked for, where, and how it went.
+  github?: (GithubSearch & { outcome: 'empty' | 'found' })[]
 }
+
+// Where a GitHub search looked: repositories (`owner/name`) and owners, lowercase; null
+// for one that named none, a search of all of GitHub.
+export type GithubScope = { repos: string[]; owners: string[] } | null
+
+export type GithubSearch = { query: string; scope: GithubScope }
 
 export type SearchRecord = {
   // The search call's tool_use_id: the transcript row its badge goes under.
@@ -212,6 +219,8 @@ export type JbLedger = {
   // and the first one edited.
   touched?: string[]
   firstEdit?: string | null
+  // The session the searches were made in: another one's (after /clear or /resume) are dropped.
+  sessionId?: string | null
 }
 
 // What one search achieved; each field only grows.
