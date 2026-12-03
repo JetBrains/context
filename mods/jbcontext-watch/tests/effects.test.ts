@@ -99,6 +99,14 @@ test('calls are sorted into searches, local searches, reads and edits', () => {
   expect(shellRead("sed -n '40,80p' src/a.kt")).toEqual({ path: 'src/a.kt', start: 40, end: 80, isPartial: true })
 })
 
+test('local searches without -n name their files: rg off a terminal, grep -r', () => {
+  const rg = parseLocalOutcome('Bash', { command: 'rg RetryPolicy src' }, 'src/A.kt:class RetryPolicy {\nsrc/b/B.kt:    val p = RetryPolicy()', false)
+  expect(rg).toMatchObject({ outcome: 'found', paths: ['src/A.kt', 'src/b/B.kt'] })
+  expect(parseLocalOutcome('Bash', { command: 'grep -r Retry .' }, 'build.gradle.kts:  id("retry")', false).paths).toEqual(['build.gradle.kts'])
+  // Text with a colon that names no file is none.
+  expect(parseLocalOutcome('Bash', { command: 'rg Retry' }, 'warning: something odd\nhttps://example.com/x: y', false).paths).toEqual([])
+})
+
 test('local searches: empty, found with paths, failed', () => {
   expect(parseLocalOutcome('Grep', { pattern: 'BackoffSchedule' }, 'No files found', false)).toEqual({
     outcome: 'empty',

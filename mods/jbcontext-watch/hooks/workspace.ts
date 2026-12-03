@@ -95,20 +95,24 @@ export function placeHit(hit: ParsedHit, workspace: Workspace | null, searchDir 
   if (hit.label === null) {
     const home = repoOfPath(workspace, searchDir || '.')
     const path = hit.path.startsWith('/') ? toRepoPath(hit.path, workspace.root) : join(home?.dir ?? '', hit.path)
-    return path === null ? hit : { ...hit, path, inRepo: repoOfPath(workspace, path)?.name ?? null }
+    if (path === null) return hit
+    const repo = repoOfPath(workspace, path)
+    return { ...hit, path, inRepo: repo?.name ?? null, key: repo?.key ?? null }
   }
   const label = hit.label
   const byName = workspace.repos.find(repo => repo.name === label) ?? workspace.repos.find(repo => repo.name.toLowerCase() === label.toLowerCase())
   const key = normalizeRepo(label)
   const repo = byName ?? workspace.repos.find(one => one.key !== null && one.key === key)
-  if (!repo || !repo.isLocal) return hit
+  if (!repo) return hit
+  // A repository declared by its URL alone: its files are read through GitHub.
+  if (!repo.isLocal) return repo.key ? { ...hit, label: repo.key, inRepo: repo.name, remote: repo.key, key: repo.key } : hit
   let path: string | null
   if (hit.path.startsWith('/')) path = toRepoPath(hit.path, workspace.root)
   // `--json-output` and a session inside the checkout name paths from the repository's root;
   // text output names a checkout below the session's directory by its relative folder.
   else if (!byName || isWithin(repo.dir, searchDir)) path = join(repo.dir, hit.path)
   else path = join(searchDir, hit.path)
-  return path === null ? hit : { ...hit, label: null, path, inRepo: repo.name }
+  return path === null ? hit : { ...hit, label: null, path, inRepo: repo.name, key: repo.key }
 }
 
 // A hit of `jbcontext search --git-remote-url <url>`: named from that repository's root,
@@ -117,12 +121,28 @@ export function placeHit(hit: ParsedHit, workspace: Workspace | null, searchDir 
 export function placeRemoteHit(hit: ParsedHit, url: string, workspace: Workspace | null): ParsedHit {
   const key = normalizeRepo(url)
   const checkout = workspace?.repos.find(repo => repo.isLocal && repo.key === key)
-  if (checkout) return { ...hit, label: null, path: join(checkout.dir, hit.path), inRepo: checkout.name }
-  return { ...hit, label: key, inRepo: urlName(url), remote: key }
+  if (checkout) return { ...hit, label: null, path: join(checkout.dir, hit.path), inRepo: checkout.name, key }
+  return { ...hit, label: key, inRepo: urlName(url), remote: key, key }
+}
+
+// A hit of a search run with `--project-path` outside the workspace: its files are none of
+// the workspace's, so the label names the directory and no read here matches it.
+export function placeElsewhere(hit: ParsedHit, dir: string): ParsedHit {
+  return { ...hit, label: dir, inRepo: null, remote: null, key: null }
+}
+
+// The value of a `jbcontext search` option, `--name value` or `--name=value`, if given.
+function optionOf(command: string, name: string): string | null {
+  const match = new RegExp(`${name}(?:=|\\s+)(?:"([^"]+)"|'([^']+)'|(\\S+))`).exec(command)
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null
 }
 
 // The repository a `jbcontext search` command scopes to with `--git-remote-url`, if any.
 export function remoteUrlOf(command: string): string | null {
-  const match = /--git-remote-url(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command)
-  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null
+  return optionOf(command, '--git-remote-url')
+}
+
+// The checkout a `jbcontext search` command searches with `--project-path`, if any.
+export function projectPathOf(command: string): string | null {
+  return optionOf(command, '--project-path')
 }

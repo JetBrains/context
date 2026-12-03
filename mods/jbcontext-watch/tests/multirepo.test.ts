@@ -88,7 +88,7 @@ function run(events: LedgerEvent[]) {
   return { ledger, badges, counts, seen }
 }
 
-test('a workspace places hits: a checkout by its label, root-relative paths, remote-only ones left foreign', () => {
+test('a workspace places hits: a checkout by its label, root-relative paths, remote-only ones as remote hits', () => {
   const [client, backoff] = parseSearchOutput(UMBRELLA_OUTPUT)!.hits.map(hit => placeHit(hit, UMBRELLA))
   expect(client).toMatchObject({ label: null, path: 'service-a/src/Client.kt', inRepo: 'service-a' })
   expect(backoff).toMatchObject({ label: null, path: 'libs/lib-c/src/RetryBackoff.kt', inRepo: 'lib-c' })
@@ -97,8 +97,13 @@ test('a workspace places hits: a checkout by its label, root-relative paths, rem
   expect(json).toMatchObject({ label: null, path: 'libs/lib-c/src/X.kt', inRepo: 'lib-c' })
   // An absolute path (a checkout outside the session's directory) made root-relative.
   expect(placeHit({ path: '/u/service-a/src/Y.kt', label: 'service-a', start: null, lines: 0, isTruncated: false, snippet: [] }, UMBRELLA)).toMatchObject({ path: 'service-a/src/Y.kt' })
-  // A remote-only repository has no files here.
-  expect(placeHit({ path: 'src/Z.kt', label: 'billing', start: null, lines: 0, isTruncated: false, snippet: [] }, UMBRELLA)).toMatchObject({ label: 'billing', path: 'src/Z.kt' })
+  // A remote-only repository has no files here: its hits are read through GitHub.
+  expect(placeHit({ path: 'src/Z.kt', label: 'billing', start: null, lines: 0, isTruncated: false, snippet: [] }, UMBRELLA)).toMatchObject({
+    label: 'github.com/acme/billing',
+    path: 'src/Z.kt',
+    inRepo: 'billing',
+    remote: 'github.com/acme/billing',
+  })
   // A session inside a checkout gets paths from that checkout's root.
   const inside: Workspace = { ...UMBRELLA, root: '/u', cwdDir: 'service-a/src', cwdRepo: 'service-a' }
   expect(placeHit({ path: 'src/A.kt', label: 'service-a', start: null, lines: 0, isTruncated: false, snippet: [] }, inside)).toMatchObject({ path: 'service-a/src/A.kt' })

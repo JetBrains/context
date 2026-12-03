@@ -16,6 +16,7 @@ import {
   commandDir,
   shellEdits,
   introducedWords,
+  githubSearchOf,
   isGithubSearch,
   isZero,
   localPathsInRepo,
@@ -27,7 +28,7 @@ import {
   toRepoPath,
   trailOf,
 } from './effects'
-import type { CallRole, LedgerEvent, StoredEffects, UseDetail } from './effects'
+import type { CallRole, LedgerEvent, ParsedHit, StoredEffects, UseDetail } from './effects'
 import {
   MAX_REPOS,
   SCAN_SKIP,
@@ -37,8 +38,10 @@ import {
   baseName,
   cleanDir,
   declaredEntries,
+  placeElsewhere,
   placeHit,
   placeRemoteHit,
+  projectPathOf,
   remoteUrlOf,
   repoOfPath,
   urlName,
@@ -750,6 +753,7 @@ function effectEvent(
     const local = parseLocalOutcome(tool, e, output, outcome.isError === true)
     const command = typeof e.command === 'string' ? e.command : null
     const isGithub = command !== null && isGithubSearch(command)
+    const github = isGithub ? githubSearchOf(command) : null
     return {
       type: 'local',
       loop,
@@ -758,6 +762,7 @@ function effectEvent(
       // A GitHub search's results are no files of this checkout.
       paths: isGithub ? [] : localPathsInRepo(local.paths, command, root(), shellDir),
       ...(isGithub ? { source: 'github' as const } : {}),
+      ...(github ? { github } : {}),
       patterns: local.patterns,
       id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
       label: localLabel(tool, e),
@@ -767,16 +772,25 @@ function effectEvent(
   if (role === 'search') {
     const parsed = parseSearchOutput(text)
     if (parsed === null || typeof e.tool_use_id !== 'string') return null
+    // `--git-remote-url` names the repository searched; else `--project-path` the checkout,
+    // and one outside the workspace has none of its files.
+    const command = tool === 'Bash' ? String(e.command ?? '') : ''
+    const remote = command ? remoteUrlOf(command) : null
+    const project = command && !remote ? projectPathOf(command) : null
+    const projectDir = project === null ? null : absolutePath(project, dir ?? cwd)
+    const searchDir = workspaceDir(projectDir ?? dir)
+    const place = (hit: ParsedHit): ParsedHit => {
+      if (remote) return placeRemoteHit(hit, remote, workspace)
+      if (projectDir !== null && searchDir === null) return placeElsewhere(hit, projectDir)
+      return placeHit(hit, workspace, searchDir ?? undefined)
+    }
     return {
       type: 'search',
       id: e.tool_use_id,
       loop,
       doneSeq,
       query: searchQuery(tool, e) ?? '',
-      hits: parsed.hits.map(hit => {
-        const remote = tool === 'Bash' ? remoteUrlOf(String(e.command ?? '')) : null
-        return remote ? placeRemoteHit(hit, remote, workspace) : placeHit(hit, workspace, workspaceDir(dir) ?? undefined)
-      }),
+      hits: parsed.hits.map(place),
       repoKey,
       cwdRepo: workspace?.cwdRepo ?? null,
     }
@@ -993,7 +1007,16 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     await update($, turnState, () => EMPTY_TURN)
-    await update($, ledgerState, value => reduce(value ?? EMPTY_LEDGER, { type: 'turn' }).ledger)
+    // Searches of another session (before a /clear, or the one left by /resume) are not
+    // this conversation's: they go, and their badges with them.
+    const sessionId = await $.session.id().catch(() => null)
+    const before = await read($, ledgerState)
+    const isOwn = before !== null && before.sessionId === sessionId
+    if (!isOwn) await update($, badgesState, () => ({}))
+    await update($, ledgerState, value => {
+      const own = isOwn && value !== null ? value : { ...EMPTY_LEDGER, seq: value?.seq ?? 0, sessionId }
+      return reduce(own, { type: 'turn' }).ledger
+    })
     await update($, countsState, value => ({ session: value?.session ?? ZERO_COUNTS, turn: ZERO_COUNTS }))
     await update($, deliveriesState, () => [])
     await update($, deliveriesPage, () => 0)

@@ -1400,3 +1400,85 @@ test('org-wide: an empty GitHub search, a --git-remote-url search, its hit read 
   expect(await band.find({ text: /jbcontext delivered: 1 found after empty GitHub searches · .*1 from another repo/ })).toBeDefined()
   await band.unmount()
 })
+
+test('no credit across sessions, nor for a --project-path search of a checkout elsewhere', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  let sessionId = 'sess'
+  on('session.id', async () => ({ value: sessionId }))
+  on('session.end', async () => ({ sessionId }))
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+      if (e.argv.includes('--abbrev-ref')) return ran('main\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  const ids: string[] = []
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    const isSearch = e.tool.startsWith('mcp__') || (e.tool === 'Bash' && String(call.command).startsWith('jbcontext search'))
+    if (isSearch) {
+      ids.push(String(call.tool_use_id))
+      return { ref: 1, result: { stdout: SEARCH_OUTPUT, stderr: '', interrupted: false }, text: SEARCH_OUTPUT } as never
+    }
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+  const badge = async (id: string, tool = 'mcp__jbcontext__code_search', input: unknown = { text: 'x' }) => {
+    const row = await $.ui.mount({
+      plugin: 'jbcontext-watch',
+      surface: 'terminal',
+      component: 'ToolUse',
+      props: { tool_use_id: id, tool, input, isRunning: false, isErrored: false, isInterrupted: false } as never,
+    })
+    const text = (await row.find({ text: /exact lines/ })) !== undefined
+    await row.unmount()
+    return text
+  }
+  const readHit = () => $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'retries', turnId: 't1' } as never)
+  // Its paths are billing's: the same path here is another file.
+  const elsewhere = { command: 'jbcontext search --project-path ../billing "retry delay"' }
+  await $.tool.call({ tool: 'Bash', ...elsewhere } as never)
+  await readHit()
+  expect(await badge(ids[0]!, 'Bash', elsewhere)).toBe(false)
+  // A search inside the repository is placed as before.
+  const here = { command: 'jbcontext search --project-path=. "retry delay"' }
+  await $.tool.call({ tool: 'Bash', ...here } as never)
+  await readHit()
+  expect(await badge(ids[1]!, 'Bash', here)).toBe(true)
+
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'retry delay' } as never)
+  // /clear: the new conversation's read is none of the old search's doing.
+  await $.session.end({ reason: 'clear' } as never)
+  sessionId = 'cleared'
+  await $.turn.start({ text: 'look at the retry policy', turnId: 't2' } as never)
+  await readHit()
+  expect(await badge(ids[2]!)).toBe(false)
+  // The new session's own searches count as ever.
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'retry delay' } as never)
+  await readHit()
+  expect(await badge(ids[3]!)).toBe(true)
+})
