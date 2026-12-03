@@ -25,6 +25,15 @@ jbcontext search -p <path> "<query>"  # <path> must be relative to the project r
 - Do not start with grep, ripgrep, or find when the search problem is still semantic or exploratory.
 - Once you get a relevant hit, switch to direct file reads. If the first search did not locate the code, run one follow-up search yourself - narrowed with `-p <directory of the best hit>` or reworded in code terms - before considering `context_explorer`.
 
+### Reading files after a search
+
+Every file you print stays in the context and is paid for again on every later step, so read what the results point at, not what might be nearby.
+
+- Open the files the results point at, one or two per command, starting with the top hits. Do not `cat` several files or a whole directory at once to look around; open the next file only when the ones you read point to it.
+- Snippets show line numbers (`83| ...`). When a snippet shows the code you need, read around it with `sed -n '<first-40>,<last+80>p' <file>` instead of the whole file. If that range is not enough, read the whole file once rather than many small slices.
+- For a large file with no snippet, look at its structure first (`rg -n "class |fun |def " <file>`) and then read only the part you need.
+- Do not re-read a file or range you already have in this thread.
+
 ## Subagent: `context_explorer`
 
 For broader or multi-step exploration that your own searches did not resolve,
