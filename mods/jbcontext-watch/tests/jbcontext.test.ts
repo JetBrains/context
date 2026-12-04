@@ -1482,3 +1482,73 @@ test('no credit across sessions, nor for a --project-path search of a checkout e
   await readHit()
   expect(await badge(ids[3]!)).toBe(true)
 })
+
+test('a search output too large to show inline is read whole from the file Claude Code kept it in', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  on('session.id', async () => ({ value: 'sess' }))
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  // 50 hits on one line, about 50 KB; the one used is the 40th, far past the cut.
+  const filler = 'x'.repeat(900)
+  const results = Array.from({ length: 50 }, (_, at) => ({
+    result: { sourcePosition: { relativePath: at === 39 ? 'src/billing/RetryPolicy.kt' : `src/other/F${at}.kt`, startOffset: 0, endOffset: 1 } },
+    content: at === 39 ? 'fun delayFor(attempt: Int): Duration = base * 2.0.pow(attempt)' : filler,
+    contentStartLine: 250,
+  }))
+  const full = `${JSON.stringify({ type: 'search_result', results })}\n`
+  const kept = '/home/dev/.claude/projects/-repo/sess/tool-results/b1.txt'
+  on('fs.read', async (_$, e) => readRange(e.path === kept ? full : '', e))
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool === 'Bash') {
+      searchId = String(call.tool_use_id)
+      return {
+        ref: 1,
+        result: { stdout: full.slice(0, 29_998), stderr: '', interrupted: false, persistedOutputPath: kept, persistedOutputSize: byteLength(full) },
+        text: `<persisted-output>\nOutput too large (48.1KB). Full output saved to: ${kept}\n\nPreview (first 2KB):\n${full.slice(0, 2048)}\n...\n</persisted-output>`,
+      } as never
+    }
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'retries', turnId: 't1' } as never)
+  const command = { command: 'jbcontext search --json-output "how retries back off"' }
+  await $.tool.call({ tool: 'Bash', ...command } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+  await clock.settle()
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'Bash', input: command, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await row.find({ text: /↳ exact lines/ })).toBeDefined()
+  await row.unmount()
+})

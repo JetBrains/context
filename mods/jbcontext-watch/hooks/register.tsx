@@ -584,6 +584,17 @@ function root(): string {
   return workspace?.root || repoRoot || cwd
 }
 
+// A command's whole output when it was too large to show inline: Claude Code keeps it in a
+// file and gives the model, and `stdout`, only its start (a 50-hit `--json-output` search,
+// one line of about 50 KB, is cut mid-line). Null when nothing was kept, or it can't be read.
+async function persistedOutput($: EngineInterface, outcome: CallOutcome): Promise<string | null> {
+  const result = outcome.result as { persistedOutputPath?: unknown; persistedOutputSize?: unknown } | undefined
+  const path = result?.persistedOutputPath
+  if (typeof path !== 'string' || path === '') return null
+  const size = typeof result?.persistedOutputSize === 'number' ? result.persistedOutputSize : READ_LIMIT
+  return $.fs.read(path, { offset: 0, length: Math.min(size, READ_LIMIT) }).catch(() => null)
+}
+
 async function readJson($: EngineInterface, path: string): Promise<unknown> {
   try {
     return JSON.parse(await $.fs.read(path))
@@ -860,7 +871,8 @@ async function recordEffect(
   try {
     const current = await read($, view)
     const repoKey = current?.repoKey ?? null
-    const made = effectEvent(role, e, outcome, startSeq, doneSeq, repoKey, shellDir)
+    const full = role === 'search' ? await persistedOutput($, outcome) : null
+    const made = effectEvent(role, e, full === null ? outcome : { ...outcome, text: full }, startSeq, doneSeq, repoKey, shellDir)
     const events = made === null ? [] : Array.isArray(made) ? made : [made]
     if (events.length === 0) return
     let changed: string[] = []
