@@ -2,6 +2,7 @@
   "$comment": [
     "Cell claude-code+claude-opus-5-5+xhigh of Ultimate Private, exported from the Agentic Benchmark page on the run pair below.",
     "jbcontext 0.9.21.1593 on the release channel, claude-code 2.1.325, flags --auto.",
+    "Warning: Older-run fallback: using build 7645863 instead of latest stable build 7776792; newer run pairs were excluded.",
     "The arm run WITHOUT jbcontext: TeamCity build #100, the baseline of this declared configuration.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "turns: mean primary-agent steps per task, from the junie_primary_steps_avg build statistic",

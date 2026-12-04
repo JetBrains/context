@@ -1,9 +1,8 @@
 {
   "$comment": [
     "Cell claude-code+claude-opus-5-5+xhigh of BenchRoom (many files, large repos), exported from the Agentic Benchmark page on the run pair below.",
-    "jbcontext 0.9.21.1593 on the release channel, claude-code 2.1.325, flags --auto.",
-    "Warning: baseline covers 395 tasks, this run 396",
-    "The arm run WITHOUT jbcontext: TeamCity build #119, the baseline of this declared configuration.",
+    "jbcontext 0.9.23.1883 on the release channel, claude-code 2.1.333, flags --auto.",
+    "The arm run WITHOUT jbcontext: TeamCity build #184, the baseline of this declared configuration.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "turns: mean primary-agent steps per task, from the junie_primary_steps_avg build statistic",
     "toolCalls: mean tool calls per task, from the junie_number_tool_calls_avg build statistic",
@@ -15,16 +14,16 @@
   "harness": "claude-code",
   "model": "claude-opus-5-5",
   "effort": "xhigh",
-  "taskCount": 395,
-  "resolvedRate": 0.5114,
+  "taskCount": 219,
+  "resolvedRate": 0.5388,
   "run": {
-    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsJbResearchPrivateSweBenchAllValidIdsAllIterationsManyFilesOrLargeRepoWithSeedsEmbark/7646023",
-    "startedAt": "20261116T160420+0000"
+    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsJbResearchPrivateSweBenchAllValidIdsAllIterationsManyFilesOrLargeRepoWithSeedsEmbark/7779128",
+    "startedAt": "20261201T100615+0000"
   },
   "metrics": {
-    "costUsd": 3.4667,
-    "turns": 71.84,
-    "toolCalls": 457.9,
-    "latencyMs": 787633.0
+    "costUsd": 3.5481,
+    "turns": 70.35,
+    "toolCalls": 448.84,
+    "latencyMs": 780580.0
   }
 }
