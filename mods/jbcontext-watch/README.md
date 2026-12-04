@@ -1,18 +1,17 @@
 # jbcontext-watch
 
-A Claude Code mod that shows what `jbcontext` is doing in the repository you are working in:
+A Claude Code mod that shows what `jbcontext` is doing in the repository you work in, and what its searches achieved.
 
-- **Status line under the prompt, always**: whether search can use the remote index, and, once a turn has been measured in a session that used jbcontext, how much of the session's exploring went through it: `jbcontext · remote index ✓ · session: 4% of exploring via jbcontext`. The index is `✓` whichever commit's snapshot search answers from, HEAD's or an older one, or another branch's; a repository with none reads `jbcontext ✗ repository not indexed`, and a failure `jbcontext ✗ <reason>`.
-- **Spinner, while a jbcontext call runs**: what it searches for, `Searching jbcontext: "where is the stats writer"…`, then for a few seconds how it went, `jbcontext: 12 hits in 1.4s`.
-- **Band above the prompt, while Claude works**: once the turn called jbcontext, its exploration so far, `this turn: 14 exploration calls · 2 via jbcontext (12 hits)`, or `indexing...` while Claude runs `jbcontext index`; ``no snapshots for this repository; run `jbcontext index` `` or why the index can't be read; and any error from the last hour. Nothing while there is none of these.
-- **A line beneath the answer, when Claude finishes a turn that called jbcontext**: the session's jbcontext calls so far, their share of its exploring tokens, and those tokens and time. Subagents count. The last such line stands as the session's summary once it ends:
+## What it shows
 
-  ```
-  jbcontext · 2 calls, 4% of this session’s exploring tokens (8.1M in 51s)
-  ```
-- **`/jbcontext` pane**: the remote index's snapshots told against HEAD, `HEAD 1a2b3c4d of main indexed 2h ago` or `HEAD 5e6f7a8b not indexed; newest snapshot of main: 1a2b3c4d, 2h ago`, the same figures for this session with their cost, today's exploration in this repository's Claude sessions with the estimated tokens and $ saved by jbcontext, and the latest searches and errors, filtered to this repository.
-
-The index status is the remote index's alone: the snapshots `jbcontext index` uploaded (kept on this machine instead with `runtime.storage local`, and then called the on-device index). Search also covers commits not indexed yet and uncommitted edits through the local overlay that `jbcontext watch` keeps, which `jbcontext status --json-output` does not report yet, so a snapshot of another commit is shown as a fact, not a warning.
+| Where | What |
+|---|---|
+| Status line, always | Whether search can use the remote index, and once measured, the session's share of exploring done through jbcontext: `jbcontext · remote index ✓ · session: 4% of exploring via jbcontext`. Otherwise `jbcontext ✗ repository not indexed` or `jbcontext ✗ <reason>`. |
+| Spinner, while a jbcontext call runs | The query, `Searching jbcontext: "where is the stats writer"…`, then briefly the result, `jbcontext: 12 hits in 1.4s`. |
+| Band above the prompt, while Claude works | Once the turn has called jbcontext: `this turn: 14 exploration calls · 2 via jbcontext (12 hits)` and `jbcontext delivered: 1 found after empty greps · 2 at the exact lines`. Also `indexing...` during `jbcontext index`, index problems, and errors from the last hour. After the turn, it lists the searches that delivered; click one to jump to it. |
+| Under a search's row | What that search achieved: `↳ found after 3 empty greps · exact lines · 2 files changed`. ctrl+o shows how: the searches before it and the reads and edits of its hits. |
+| Below the answer | After a turn that called jbcontext: `jbcontext · 2 calls, 4% of this session’s exploring tokens (8.1M in 51s)`. The last one stands as the session's summary. |
+| `/jbcontext` pane | Index snapshots against HEAD, this session's figures and cost, today's tokens and $ saved in this repository, and the latest searches and errors. |
 
 | Command | Does |
 |---|---|
@@ -20,9 +19,43 @@ The index status is the remote index's alone: the snapshots `jbcontext index` up
 | `/jbcontext close` | Closes the pane (also ctrl+x x) |
 | `/jbcontext band` | Hides or shows the band |
 
+## Search effects
+
+A hit counts once Claude reads or edits its file after the search. Edits made with Claude's edit tools, `sed -i` and `perl -i` all count.
+
+| Effect | When |
+|---|---|
+| found after N empty greps | grep, rg, find or git grep came up empty before the search found the file, and none of them found anything: two or more empty ones, or one that shares a word with the query. |
+| found by meaning | No word of the query is in the file's path or snippet. |
+| exact lines | A partial read or an edit landed within 10 lines of a hit. |
+| N files changed | Two or more of the search's files were edited. |
+
+The first two go only to the first search of the turn that listed the file, and only if Claude hadn't already seen the file that turn in a grep's output, a read or an edit. A search keeps collecting effects during its own turn and the next one; searches from before a `/clear` or `/resume` don't. Daily totals are kept per repository in the mod's store (`effects:<repository>`).
+
+## Several repositories
+
+**Umbrella folder.** A folder whose checkouts `jbcontext search` covers: those in its `.jbcontext.json` `repositories` list, or else the checkouts up to two levels down. Start Claude in the umbrella folder; started inside a checkout, the mod sees only that checkout. The repository Claude works in is the session's checkout; otherwise the ones it read or edited earlier in the turn, not counting hits it followed; otherwise the first one it edits. A hit in any other checkout shows the strongest of:
+
+| Effect | When |
+|---|---|
+| changed in another repo | Its file was edited. |
+| defined in another repo | A class, function or constant the hit defines shows up in code Claude adds, or was searched for with no result. |
+| read in another repo | Its file was read. |
+
+**Repositories not checked out.** These are hits of `jbcontext search --git-remote-url <repo>`, or of a repository that `.jbcontext.json` lists by URL only. They count as read once Claude opens them with `gh api repos/<owner>/<repo>/contents/<path>` or a GitHub file URL. "Defined" works from what that read printed, so the output must be raw text (`-H "Accept: application/vnd.github.raw"`). These hits come without line numbers, because the CLI has no checkout to take them from, so **exact lines** and **files changed** never apply to them.
+
+**After GitHub searches.** A search also shows **found after N empty GitHub searches** when `gh search code|repos` or `gh api search/...` came up empty first. Only GitHub searches that covered the file's repository count: all of GitHub, or its owner or repository named by `--repo`, `--owner`, `repo:`, `org:` or `user:`. None of them may have found anything, and a single one must share a word with the query.
+
+A search with `--project-path` outside the workspace gets no credit. The band counts cross-repo help as `N from another repo`; ctrl+o lists the files and, for **defined**, the names.
+
+## Index status
+
+The status line reports the remote index only: the snapshots `jbcontext index` uploaded, or the on-device index with `runtime.storage local`. `✓` means search can answer from a snapshot, whether it is HEAD's, an older commit's or another branch's. Search also covers commits not indexed yet and uncommitted edits, through the local overlay `jbcontext watch` keeps. `jbcontext status` doesn't report that overlay yet, so a snapshot of another commit is shown as a fact, not a warning.
+
 ## Where the data comes from
 
 - Searches and errors: the CLI's local stats files, `$JBCONTEXT_HOME/stats/YYYY-MM-DD.json` (default `~/.jbcontext`), last 7 days. A search or error belongs to this repository when its recorded repository URL matches, or, when it records none, when it ran inside the session's directory. An error that records neither a repository nor a directory (an expired token, say) shows in every repository.
+- Search effects: the output of each search, read from the file Claude Code saves it to when it is too large to show inline; and the output, reads and edits of the calls around it.
 - Index status: `git rev-parse` and `jbcontext status --json-output`, at session start, every 2 minutes, and after `jbcontext index`.
 - The turn's exploration: its tool calls as each ends, subagents' included; one refused never ran and does not count. An exploration call is a Read, Grep, Glob, LS, NotebookRead or LSP call, a shell command led by a read-only one (`grep`, `rg`, `find`, `ls`, `cat`, `head`, `sed -n`, `git log`/`show`/`grep`/`blame`, ...), or a jbcontext call: a jbcontext MCP tool or a shell `jbcontext search`/`repos`. A jbcontext call's hits and time come from the search event it writes to the stats files.
 - This session, at the end of each turn once the session's transcripts show a jbcontext call (or while the pane is open): `jbcontext analyze --projects-dir <dir> --agent claude --min-tool-calls 0 --json-output`, `<dir>` a folder under `$TMPDIR/jbcontext-watch/` linking this session's transcript and each of its subagents' (as sessions of their own, the only way the CLI counts a subagent's tokens). Exploring tokens, time and cost are the CLI's Exploring phase; the session's cost is all its phases. The jbcontext part is the tokens billed for the responses that called a jbcontext MCP tool or ran `jbcontext search`/`repos` in a shell, a response that also called other tools split evenly among its calls: the same way the CLI bills a response to the phase of its tool calls.

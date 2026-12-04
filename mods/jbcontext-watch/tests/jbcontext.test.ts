@@ -996,3 +996,559 @@ test('a transcript over 4 MiB is read in ranges, on from where the last read sto
   transcript = `${TRANSCRIPT}\n`
   expect(await turn('t5')).toBe('jbcontext · 2 calls, 20% of this session’s exploring tokens (4K in 1m 15s)')
 })
+
+const SEARCH_OUTPUT = [
+  '1. File: src/billing/RetryPolicy.kt',
+  '  Content:',
+  '     250|     fun delayFor(attempt: Int): Duration = base * 2.0.pow(attempt)',
+  '     251|     fun shouldGiveUp(attempt: Int) = attempt >= maxAttempts',
+  '',
+  '2. File: src/billing/Charge.kt',
+  '  Content:',
+  '      12|     val schedule = BackoffSchedule(maxAttempts = 5)',
+].join('\n')
+
+test('effects show under the search row and in the band, and survive a subagent turn', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  const store = new Map<string, unknown>()
+  on('store.get', async (_$, e) => ({ value: store.get(e.key) }))
+  on('store.set', async (_$, e) => (store.set(e.key, e.value), { value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  let groupExpanded: boolean | undefined
+  on('ui.render', async ($, e) => {
+    if (e.component === 'ToolGroup') groupExpanded = (e.props as { isExpanded: boolean }).isExpanded
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+      if (e.argv.includes('--abbrev-ref')) return ran('main\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool === 'Bash') return { ref: 1, result: { stdout: '', stderr: '', interrupted: false }, text: 'Exit code 1', isError: true } as never
+    if (e.tool.startsWith('mcp__')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: {}, text: SEARCH_OUTPUT } as never
+    }
+    if (e.tool === 'Read') {
+      return {
+        ref: 1,
+        result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+        text: '...',
+      } as never
+    }
+    // Edit: the hunk sits at the line the search pointed at.
+    return {
+      ref: 1,
+      result: { filePath: call.file_path, oldString: '', newString: '', originalFile: null, structuredPatch: [{ oldStart: 12, oldLines: 1, newStart: 12, newLines: 1, lines: [] }], userModified: false, replaceAll: false },
+      text: 'ok',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'make retries back off', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'rg -n "RetryBackoff" src' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'grep -rn "backoff" src' } as never)
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'where retries back off between attempts' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+  // A subagent's turn starts inside this one, and edits one of the files.
+  await $.turn.start({ text: 'edit it', turnId: 't2', agentId: 'a1' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/billing/Charge.kt', old_string: 'x', new_string: 'y', agentId: 'a1' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/billing/RetryPolicy.kt', old_string: 'x', new_string: 'y' } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await row.find({ text: /found after 2 empty greps · exact lines · 2 files changed/ })).toBeDefined()
+  expect(await row.find({ text: /ctrl\+o: how/ })).toBeDefined()
+  await row.unmount()
+
+  // Expanded (ctrl+o): the trail, from the empty greps to the edits on the hits.
+  const expanded = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await expanded.find({ text: /rg -n "RetryBackoff" src/ })).toBeDefined()
+  expect(await expanded.find({ text: /nothing found/ })).toBeDefined()
+  expect(await expanded.find({ text: /jbcontext search "where retries back off between attempts"/ })).toBeDefined()
+  expect(await expanded.find({ text: /Read src\/billing\/RetryPolicy\.kt:240-279/ })).toBeDefined()
+  expect(await expanded.find({ text: /hit #1, lines 250-251 · on the hit/ })).toBeDefined()
+  expect(await expanded.find({ text: /Edit src\/billing\/Charge\.kt:12/ })).toBeDefined()
+  await expanded.unmount()
+
+  // A folded run holding that search unfolds; one without a search stays folded.
+  const group = (calls: unknown[]) =>
+    $.ui.mount({ plugin: 'jbcontext-watch', surface: 'terminal', component: 'ToolGroup', props: { calls, isActive: false, isExpanded: false } as never })
+  const call = (tool: string, input: unknown, tool_use_id: string) => ({ tool, input, tool_use_id, isRunning: false, isErrored: false, isInterrupted: false })
+  let folded = await group([call('Bash', { command: 'rg x' }, 'other'), call('mcp__jbcontext__code_search', { text: 'x' }, searchId)])
+  expect(groupExpanded).toBe(true)
+  await folded.unmount()
+  folded = await group([call('Bash', { command: 'rg x' }, 'other')])
+  expect(groupExpanded).toBe(false)
+  await folded.unmount()
+
+  const band = async () =>
+    $.ui.mount({
+      plugin: 'jbcontext-watch',
+      surface: 'terminal',
+      component: 'AbovePrompt',
+      props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+    })
+  let ui = await band()
+  // The subagent's turn start reset nothing: the band still counts the main turn's calls.
+  expect(await ui.find({ text: /this turn: 4 exploration calls · 1 via jbcontext/ })).toBeDefined()
+  expect(await ui.find({ text: /jbcontext delivered: 1 found after empty greps · 1 at the exact lines · 1 search → several files changed/ })).toBeDefined()
+  // While Claude works the totals line alone: the list waits for the turn's end.
+  expect(await ui.find({ text: /click a row to go to its search/ })).toBeUndefined()
+  await ui.unmount()
+
+  // Once the turn ended the band stays, with the list, until the next prompt.
+  const idle = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  // The totals line gives way to its heading and a row per search.
+  expect(await idle.find({ text: /^jbcontext delivered:$/ })).toBeDefined()
+  expect(await idle.find({ text: /delivered: 1 found/ })).toBeUndefined()
+  expect(await idle.find({ text: /↳ found after 2 empty greps · exact lines · 2 files changed/ })).toBeDefined()
+  expect(await idle.find({ text: /"where retries back off between attempts"/ })).toBeDefined()
+  expect(await idle.find({ text: /click a row to go to its search/ })).toBeDefined()
+  await idle.unmount()
+
+  const stored = store.get('effects:github.com/acme/widgets') as { days: Record<string, { afterEmpty: number; multiFile: number }> }
+  const today = Object.values(stored.days)[0]
+  expect(today?.afterEmpty).toBe(1)
+  expect(today?.multiFile).toBe(1)
+
+  // A new main turn clears the band's line; the badge under the search stays.
+  await $.turn.start({ text: 'next', turnId: 't3' } as never)
+  ui = await band()
+  expect(await ui.find({ text: /delivered/ })).toBeUndefined()
+  await ui.unmount()
+  const again = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await again.find({ text: /found after 2 empty greps/ })).toBeDefined()
+  await again.unmount()
+})
+
+test('after the turn the band lists 3 deliveries a page, p and n turn pages, a new turn starts over', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') return ran(e.argv.includes('--show-toplevel') ? '/repo\n' : `${HEAD}\n`)
+    return ran(STATUS)
+  })
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool.startsWith('mcp__')) return { ref: 1, result: {}, text: SEARCH_OUTPUT } as never
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'look around', turnId: 't1' } as never)
+  // Four searches, each followed by a read on its hit's lines: four deliveries.
+  for (const query of ['first query', 'second query', 'third query', 'fourth query']) {
+    await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: query } as never)
+    await $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+  }
+  await clock.settle()
+
+  const mount = () =>
+    $.ui.mount({
+      plugin: 'jbcontext-watch',
+      surface: 'terminal',
+      component: 'AbovePrompt',
+      props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 120, scroll: { offset: 0, bodyRows: 19 }, view: {} } as never,
+    })
+  let ui = await mount()
+  const queries = async () =>
+    (await ui.findAll({ type: 'Button' }))
+      .filter(found => String(found.key ?? '').startsWith('jump:'))
+      .map(found => found.text.match(/"(\w+) query"/)?.[1])
+  expect(await queries()).toEqual(['first', 'second', 'third'])
+  expect(await ui.find({ text: /1–3 of 4/ })).toBeDefined()
+  expect(await ui.find({ text: /more: click ‹ prev \/ next ›, or alt\+↑ \/ alt\+↓ \(⌥ on Mac\)/ })).toBeDefined()
+  // No hotkeys: rows and pager are clicked, and keys stay the prompt's.
+  expect(await ui.find({ text: /ctrl\+x|ctrl\+o|^\d: / })).toBeUndefined()
+  expect((await ui.find({ key: "page:next" }))?.props).toMatchObject({ action: "app:diffFileListDown" })
+  expect(await ui.find({ key: 'page:prev' })).toBeUndefined()
+
+  await ui.press({ key: 'page:next' })
+  expect(await queries()).toEqual(['fourth'])
+  expect(await ui.find({ text: /4–4 of 4/ })).toBeDefined()
+  expect(await ui.find({ key: 'page:next' })).toBeUndefined()
+  await ui.press({ key: 'page:prev' })
+  expect(await queries()).toEqual(['first', 'second', 'third'])
+  await ui.press({ key: 'page:next' })
+  await ui.unmount()
+
+  // The next prompt clears the list, and the next turn's list starts on its first page.
+  await $.turn.start({ text: 'again', turnId: 't2' } as never)
+  ui = await mount()
+  expect(await ui.find({ text: /of 4/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('an umbrella session: checkouts found below it, a hit in another one whose definition an edit here uses', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })
+  on('fs.list', async (_$, e) => ({ value: e.path === '/u' ? [dir('service-a'), dir('libs'), dir('node_modules')] : e.path === '/u/libs' ? [dir('lib-c')] : [] }))
+  on('fs.exists', async (_$, e) => ({ value: ['/u/service-a/.git', '/u/libs/lib-c/.git', '/u/service-a', '/u/libs/lib-c'].includes(e.path) }))
+  on('fs.read', async () => {
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  // The umbrella folder is no checkout; each checkout below it has its remote.
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    const at = e.argv[1] === '-C' ? e.argv[2] : ''
+    if (e.argv.includes('remote') && at === '/u/service-a') return ran('git@github.com:acme/service-a.git\n')
+    if (e.argv.includes('remote') && at === '/u/libs/lib-c') return ran('git@github.com:acme/lib-c.git\n')
+    return { value: { exitCode: 128, stdout: '', stderr: 'fatal: not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const output = [
+    '1. service-a: File: service-a/src/Client.kt',
+    '  Content:',
+    '      10| class Client(private val http: HttpClient) {',
+    '',
+    '---',
+    '',
+    '1. lib-c: File: libs/lib-c/src/RetryBackoff.kt',
+    '  Content:',
+    '       5| class RetryBackoff(val baseDelayMs: Long) {',
+  ].join('\n')
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool.startsWith('mcp__')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: {}, text: output } as never
+    }
+    if (e.tool === 'Read') return { ref: 1, result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 30, startLine: 1, totalLines: 30 } }, text: '...' } as never
+    return {
+      ref: 1,
+      result: { filePath: call.file_path, originalFile: 'class Client(private val http: HttpClient) {}', structuredPatch: [{ oldStart: 10, oldLines: 1 }] },
+      text: 'ok',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/u', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'make the client back off', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/u/service-a/src/Main.kt' } as never)
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'how do retries back off between attempts' } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/u/service-a/src/Client.kt', old_string: 'HttpClient) {', new_string: 'HttpClient, val backoff: RetryBackoff) {' } as never)
+  await clock.settle()
+
+  let badge = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await badge.find({ text: /↳ defined in another repo \(lib-c\)/ })).toBeDefined()
+  await badge.unmount()
+  // An in-place shell edit of the hit there, run from the umbrella folder: changed in another repo.
+  await $.tool.call({ tool: 'Bash', command: `perl -i -pe 'print "// note\\n" if $. == 5' libs/lib-c/src/RetryBackoff.kt` } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await row.find({ text: /↳ changed in another repo \(lib-c\) · .*exact lines · 2 files changed/ })).toBeDefined()
+  expect(await row.find({ text: /perl libs\/lib-c\/src\/RetryBackoff\.kt:5/ })).toBeDefined()
+  expect(await row.find({ text: /changed in another repo \(lib-c\)$/ })).toBeDefined()
+  await row.unmount()
+
+  const band = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  expect(await band.find({ text: /jbcontext delivered: .*1 from another repo/ })).toBeDefined()
+  await band.unmount()
+})
+
+test('org-wide: an empty GitHub search, a --git-remote-url search, its hit read through gh, its class used here', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  mock.store(on)
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('fs.read', async () => {
+    throw new Error('ENOENT')
+  })
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => h($.ui.resolve(e).Text, {}, 'engine') as RenderElement)
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+    if (e.argv.includes('remote')) return ran('git@github.com:acme/widgets.git\n')
+    return ran(`${HEAD}\n`)
+  })
+  const remoteOutput = [
+    'Searched revision: 3f2c1ab9d0e1',
+    '',
+    '1. File: src/billing/RetryBackoff.kt',
+  ].join('\n')
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    const command = String(call.command ?? '')
+    if (command.startsWith('gh search')) return { ref: 1, result: { stdout: '', stderr: '', interrupted: false }, text: '(Bash completed with no output)' } as never
+    if (command.includes('jbcontext search')) {
+      searchId = String(call.tool_use_id)
+      return { ref: 1, result: { stdout: remoteOutput, stderr: '', interrupted: false }, text: remoteOutput } as never
+    }
+    if (command.startsWith('gh api')) {
+      const source = 'package acme.billing\n\nclass RetryBackoff(private val baseDelayMs: Long) {\n}'
+      return { ref: 1, result: { stdout: source, stderr: '', interrupted: false }, text: source } as never
+    }
+    return { ref: 1, result: { filePath: call.file_path, originalFile: 'class Client {}', structuredPatch: [{ oldStart: 1, oldLines: 1 }] }, text: 'ok' } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'reuse the billing retry backoff', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'gh search code "retry delay" --owner acme' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'jbcontext search --git-remote-url github.com/acme/billing "retry delay between billing attempts"' } as never)
+  await $.tool.call({ tool: 'Bash', command: `gh api repos/acme/billing/contents/src/billing/RetryBackoff.kt -H "Accept: application/vnd.github.raw" | sed -n '1,40p'` } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/src/Client.kt', old_string: 'class Client {}', new_string: 'class Client { val backoff = RetryBackoff(100) }' } as never)
+  await clock.settle()
+
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
+  })
+  expect(await row.find({ text: /↳ defined in another repo \(billing\) · found after 1 empty GitHub search$/ })).toBeDefined()
+  expect(await row.find({ text: /gh search code "retry delay" --owner acme/ })).toBeDefined()
+  expect(await row.find({ text: /gh billing:src\/billing\/RetryBackoff\.kt:1-40/ })).toBeDefined()
+  expect(await row.find({ text: /defines RetryBackoff, now used in src\/Client\.kt/ })).toBeDefined()
+  await row.unmount()
+
+  const band = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} } as never,
+  })
+  expect(await band.find({ text: /jbcontext delivered: 1 found after empty GitHub searches · .*1 from another repo/ })).toBeDefined()
+  await band.unmount()
+})
+
+test('no credit across sessions, nor for a --project-path search of a checkout elsewhere', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  let sessionId = 'sess'
+  on('session.id', async () => ({ value: sessionId }))
+  on('session.end', async () => ({ sessionId }))
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+      if (e.argv.includes('--abbrev-ref')) return ran('main\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  const ids: string[] = []
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    const isSearch = e.tool.startsWith('mcp__') || (e.tool === 'Bash' && String(call.command).startsWith('jbcontext search'))
+    if (isSearch) {
+      ids.push(String(call.tool_use_id))
+      return { ref: 1, result: { stdout: SEARCH_OUTPUT, stderr: '', interrupted: false }, text: SEARCH_OUTPUT } as never
+    }
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+  const badge = async (id: string, tool = 'mcp__jbcontext__code_search', input: unknown = { text: 'x' }) => {
+    const row = await $.ui.mount({
+      plugin: 'jbcontext-watch',
+      surface: 'terminal',
+      component: 'ToolUse',
+      props: { tool_use_id: id, tool, input, isRunning: false, isErrored: false, isInterrupted: false } as never,
+    })
+    const text = (await row.find({ text: /exact lines/ })) !== undefined
+    await row.unmount()
+    return text
+  }
+  const readHit = () => $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'retries', turnId: 't1' } as never)
+  // Its paths are billing's: the same path here is another file.
+  const elsewhere = { command: 'jbcontext search --project-path ../billing "retry delay"' }
+  await $.tool.call({ tool: 'Bash', ...elsewhere } as never)
+  await readHit()
+  expect(await badge(ids[0]!, 'Bash', elsewhere)).toBe(false)
+  // A search inside the repository is placed as before.
+  const here = { command: 'jbcontext search --project-path=. "retry delay"' }
+  await $.tool.call({ tool: 'Bash', ...here } as never)
+  await readHit()
+  expect(await badge(ids[1]!, 'Bash', here)).toBe(true)
+
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'retry delay' } as never)
+  // /clear: the new conversation's read is none of the old search's doing.
+  await $.session.end({ reason: 'clear' } as never)
+  sessionId = 'cleared'
+  await $.turn.start({ text: 'look at the retry policy', turnId: 't2' } as never)
+  await readHit()
+  expect(await badge(ids[2]!)).toBe(false)
+  // The new session's own searches count as ever.
+  await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'retry delay' } as never)
+  await readHit()
+  expect(await badge(ids[3]!)).toBe(true)
+})
+
+test('a search output too large to show inline is read whole from the file Claude Code kept it in', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  on('session.id', async () => ({ value: 'sess' }))
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/repo\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  // 50 hits on one line, about 50 KB; the one used is the 40th, far past the cut.
+  const filler = 'x'.repeat(900)
+  const results = Array.from({ length: 50 }, (_, at) => ({
+    result: { sourcePosition: { relativePath: at === 39 ? 'src/billing/RetryPolicy.kt' : `src/other/F${at}.kt`, startOffset: 0, endOffset: 1 } },
+    content: at === 39 ? 'fun delayFor(attempt: Int): Duration = base * 2.0.pow(attempt)' : filler,
+    contentStartLine: 250,
+  }))
+  const full = `${JSON.stringify({ type: 'search_result', results })}\n`
+  const kept = '/home/dev/.claude/projects/-repo/sess/tool-results/b1.txt'
+  on('fs.read', async (_$, e) => readRange(e.path === kept ? full : '', e))
+  let searchId = ''
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool === 'Bash') {
+      searchId = String(call.tool_use_id)
+      return {
+        ref: 1,
+        result: { stdout: full.slice(0, 29_998), stderr: '', interrupted: false, persistedOutputPath: kept, persistedOutputSize: byteLength(full) },
+        text: `<persisted-output>\nOutput too large (48.1KB). Full output saved to: ${kept}\n\nPreview (first 2KB):\n${full.slice(0, 2048)}\n...\n</persisted-output>`,
+      } as never
+    }
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'retries', turnId: 't1' } as never)
+  const command = { command: 'jbcontext search --json-output "how retries back off"' }
+  await $.tool.call({ tool: 'Bash', ...command } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+  await clock.settle()
+  const row = await $.ui.mount({
+    plugin: 'jbcontext-watch',
+    surface: 'terminal',
+    component: 'ToolUse',
+    props: { tool_use_id: searchId, tool: 'Bash', input: command, isRunning: false, isErrored: false, isInterrupted: false } as never,
+  })
+  expect(await row.find({ text: /↳ exact lines/ })).toBeDefined()
+  await row.unmount()
+})
