@@ -1,1 +1,1 @@
-Use {{JBCONTEXT}} search (Air Context) for meaning; choose an enabled local command for exact or structural questions. Enabled: {{ACCIO_TOOL_NAMES}}. Read known files directly; use the existing fallback for unavailable capabilities.
+Reuse known locations; query for missing context, a new question, or relevant code changes. Meaning: {{JBCONTEXT}} search. Exact/structural tools: {{ACCIO_TOOL_NAMES}}. Read known files directly.

@@ -5,7 +5,7 @@ description: "Find code by meaning with Air Context and inspect exact names and 
 
 # Repository search with {{JBCONTEXT}}
 
-Use the matching command throughout the task, including follow-ups and after edits.
+Read known files directly and reuse discovered locations. Use these commands for missing context; repeat a query only for a new question or relevant code changes.
 Semantic search always uses Air Context (`{{JBCONTEXT}} search` or registered `code_search` MCP).
 Do not invoke Accio directly or use its semantic/context search.
 

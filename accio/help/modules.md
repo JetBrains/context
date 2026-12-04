@@ -2,6 +2,8 @@
 
 Inspect build-module structure: `{{JBCONTEXT}} modules --paths src/Service.kt`.
 
+Module labels describe index structure and are not verified executable Gradle project paths. Check settings.gradle or settings.gradle.kts before constructing Gradle commands.
+
 ## Scope and results
 
 Use `--scope <path-or-glob>` to narrow searches, `--project <checkout>` for another local checkout,
