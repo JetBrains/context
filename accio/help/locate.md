@@ -16,3 +16,5 @@ Out-of-scope or corrected-scope suggestions appear separately as alternatives an
 requested scope. Multiple targets have independent numbered text answers. JSON shapes follow the command:
 name commands and files return arrays; locate returns one object for one query and an array for several.
 Plain output stays header-free. Empty results alone do not prove absence: check scope, spelling, and tool choice.
+
+Exact results omit native ranked fallback suggestions; use Air Context search explicitly for semantic results. In JSON, the optional `ranked` array is empty and `note` names the Air command; exact `hits`, `total`, coverage and completeness retain their native values. `--plain` retains native grep-shaped output.
