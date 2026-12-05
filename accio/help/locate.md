@@ -1,6 +1,6 @@
 # {{JBCONTEXT}} locate
 
-Exact text or regex occurrences: `{{JBCONTEXT}} locate "literal"` or `{{JBCONTEXT}} locate 'pattern' --mode regex`. Pass several texts for independent answers; use `-e '--option-like-text'` for a query starting with a dash, `-i` for case-insensitive search, and `-C 2` for surrounding lines. `--path` aliases `--scope`. Semantic mode is unavailable.
+Exact text or regex occurrences: `{{JBCONTEXT}} locate "literal"` or `{{JBCONTEXT}} locate 'pattern' --mode regex`. Pass several texts for independent answers; use `-e '--option-like-text'` for a query starting with a dash, `-i` for case-insensitive search, and `-C 2` for surrounding lines. `--path` aliases `--scope`. Literal queries without an indexable ASCII word need an explicit `--scope <file-or-directory>`; an unscoped query is rejected rather than returning an unsearched zero.
 
 Semantic mode is unavailable through this wrapper; use `{{JBCONTEXT}} search "question"` for Air Context semantic search.
 

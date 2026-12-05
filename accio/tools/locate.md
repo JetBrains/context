@@ -1,1 +1,1 @@
-| Exact text | `{{JBCONTEXT}} locate "text"` |
+| Exact text (punctuation-only: add `--scope PATH`) | `{{JBCONTEXT}} locate "text"` |
