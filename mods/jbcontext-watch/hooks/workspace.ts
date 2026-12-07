@@ -115,12 +115,25 @@ export function placeHit(hit: ParsedHit, workspace: Workspace | null, searchDir 
   return path === null ? hit : { ...hit, label: null, path, inRepo: repo.name, key: repo.key }
 }
 
+// The checkout here of a repository, by its key (`github.com/org/repo`), if any.
+export function checkoutOf(workspace: Workspace | null, key: string): WorkspaceRepo | null {
+  return workspace?.repos.find(repo => repo.isLocal && repo.key === key) ?? null
+}
+
+// A repository's file as the workspace names it, when that repository is checked out here
+// (the session's own one with no workspace): read through GitHub, it is still that file.
+export function checkedOutPath(workspace: Workspace | null, repoKey: string | null, key: string, path: string): { path: string; repo: string | null } | null {
+  const checkout = checkoutOf(workspace, key)
+  if (checkout) return { path: join(checkout.dir, path), repo: checkout.name }
+  return workspace === null && key === repoKey ? { path: path.replace(/^\.\//, ''), repo: null } : null
+}
+
 // A hit of `jbcontext search --git-remote-url <url>`: named from that repository's root,
 // without a label. A workspace checkout of that repository places it like its own hits;
 // any other is a remote hit, labelled by its repositoryId.
 export function placeRemoteHit(hit: ParsedHit, url: string, workspace: Workspace | null): ParsedHit {
   const key = normalizeRepo(url)
-  const checkout = workspace?.repos.find(repo => repo.isLocal && repo.key === key)
+  const checkout = checkoutOf(workspace, key)
   if (checkout) return { ...hit, label: null, path: join(checkout.dir, hit.path), inRepo: checkout.name, key }
   return { ...hit, label: key, inRepo: urlName(url), remote: key, key }
 }

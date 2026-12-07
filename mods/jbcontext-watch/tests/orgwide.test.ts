@@ -15,6 +15,7 @@ import {
   parseSearchOutput,
   reduce,
   remoteRead,
+  shellWords,
   trailOf,
 } from '../hooks/effects'
 import type { LedgerEvent, UseDetail } from '../hooks/effects'
@@ -96,6 +97,42 @@ test("GitHub searches: gh search code|repos and gh api search; empty as gh print
     expect(parseLocalOutcome('Bash', { command: 'gh search code x' }, text, false).outcome).toBe('empty')
   }
   expect(parseLocalOutcome('Bash', { command: 'gh search code x' }, 'acme/billing:src/A.kt: class RetryBackoff', false).outcome).toBe('found')
+})
+
+test("a search's own trailing echo/printf output is none of its results", () => {
+  const outcome = (command: string, text: string) => parseLocalOutcome('Bash', { command }, text, false).outcome
+  expect(outcome('gh search code "retry delay" --owner acme; echo "exit=$?"', 'exit=0\n')).toBe('empty')
+  expect(outcome('gh search code retry; echo $?', '0')).toBe('empty')
+  expect(outcome('gh search code retry; echo ---; echo "rc: ${PIPESTATUS[0]}"', '---\nrc: 0')).toBe('empty')
+  expect(outcome('gh search code retry; printf "exit=%d\\n" $?', 'exit=0')).toBe('empty')
+  expect(outcome("rg Retry src; printf 'exit=%d\\n' $?", 'exit=1')).toBe('empty')
+  expect(outcome('rg Retry src; echo -e "---\\nexit=$?"', '---\nexit=1')).toBe('empty')
+  expect(outcome('rg Retry src; echo "count: $(rg -c Retry src)"', 'count: ')).toBe('empty')
+  expect(outcome('rg Retry src && echo done', 'done')).toBe('empty')
+  expect(outcome('rg Retry src || echo "no matches"', 'no matches')).toBe('empty')
+  // Results stay results: an echo strips only its own last lines, and a bare expansion, which could print anything, none.
+  expect(outcome('gh search code retry; echo "exit=$?"', 'acme/billing:src/A.kt: class RetryBackoff\nexit=0')).toBe('found')
+  expect(outcome('rg Retry src; echo $x', 'src/A.kt:3:Retry')).toBe('found')
+  expect(outcome('rg -l Retry src; echo "$f.kt"', 'src/A.kt\nsrc/B.kt')).toBe('found')
+  expect(outcome('rg Retry src | wc -l; echo $?', '5\n0')).toBe('found')
+})
+
+test("the exit code a trailing echo reports: an error is no empty search; gh's exit 1 always an error", () => {
+  const outcome = (command: string, text: string, isError = false) => parseLocalOutcome('Bash', { command }, text, isError).outcome
+  expect(outcome('rg "a(" src 2>/dev/null; echo "exit=$?"', 'exit=2')).toBe('failed')
+  expect(outcome('rg Retry src; echo "exit=$?"', 'exit=1')).toBe('empty')
+  expect(outcome('gh search code retry --owner acme 2>/dev/null; echo "exit=$?"', 'exit=1')).toBe('failed')
+  expect(outcome('gh search code retry --owner acme 2>&1; echo "exit=$?"', 'HTTP 401: Bad credentials (https://api.github.com/search/code)\nexit=1')).toBe('failed')
+  // After a pipe `$?` is the last command's, which says nothing of the search.
+  expect(outcome('gh search code retry | head -5; echo "exit=$?"', 'exit=1')).toBe('empty')
+  // gh's errors without an exit code to read, and its bare exit 1, which for grep means no match.
+  expect(outcome('gh search code retry 2>&1 | head -20', 'HTTP 403: API rate limit exceeded for user ID 1.')).toBe('failed')
+  expect(outcome('gh search code retry', 'To get started with GitHub CLI, please run:  gh auth login')).toBe('failed')
+  expect(outcome('gh search code retry 2>/dev/null', 'Exit code 1', true)).toBe('failed')
+  expect(outcome('grep -rn Retry src', 'Exit code 1', true)).toBe('empty')
+  // A redirection to a descriptor splits no command.
+  expect(shellWords('gh search code retry 2>&1; echo "exit=$?"')).toEqual([['gh', 'search', 'code', 'retry', '2>&1'], ['echo', 'exit=$?']])
+  expect(shellWords('rg x &>/dev/null & echo ok')).toEqual([['rg', 'x', '&>/dev/null'], ['echo', 'ok']])
 })
 
 test('a --git-remote-url search: its hits remote unless a checkout here is that repository', () => {

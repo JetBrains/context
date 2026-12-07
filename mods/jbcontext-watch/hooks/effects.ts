@@ -65,13 +65,15 @@ function gitSub(words: string[]): string | undefined {
 // words with quotes removed (unlike commandSegments, which blanks quoted strings).
 export function shellWords(command: string): string[][] {
   const segments: string[][] = [[]]
-  const token = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\|\||&&|[|;&\n])|([^\s|;&"']+)/g
+  // A redirection to a descriptor (`2>&1`, `&>file`) stays one word: its `&` splits nothing.
+  const token = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\|\||&&|[|;\n]|&(?!>))|((?:\d*>&\d*|&>|[^\s|;&"'])+)/g
   for (let match = token.exec(command); match; match = token.exec(command)) {
     if (match[3] !== undefined) {
       segments.push([])
       continue
     }
-    const text = match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : (match[2] ?? match[4] ?? '')
+    // Inside double quotes a backslash escapes only `$`, a backtick, `"`, `\` and a newline.
+    const text = match[1] !== undefined ? match[1].replace(/\\([$`"\\\n])/g, '$1') : (match[2] ?? match[4] ?? '')
     segments[segments.length - 1]!.push(text)
   }
   return segments.filter(words => words.length > 0 && words[0] !== 'cd' && !/^[A-Za-z_]\w*=/.test(words[0]!))
@@ -476,27 +478,37 @@ export type LocalOutcome = { outcome: 'empty' | 'found' | 'failed'; paths: strin
 
 const MAX_LOCAL_PATHS = 500
 const FAILURE = /regex parse error|No such file or directory|Invalid (?:regular expression|argument)|unrecognized option|unknown option/i
+// gh's own errors, as it prints them on a line of their own: an HTTP status, a sign-in or network failure.
+const GH_FAILURE = /^(?:HTTP \d{3}\b|.*\bgh auth login\b|error connecting to )/im
 
 // How a local search went, from its output: empty, found something (and which files it
 // named), or failed (an error, which says nothing about the code).
 export function parseLocalOutcome(tool: string, args: unknown, text: string, isError: boolean): LocalOutcome {
   const record = (args ?? {}) as Record<string, unknown>
   const patterns = localPatterns(tool, record)
+  const command = typeof record.command === 'string' ? record.command : ''
+  const segments = shellWords(command)
+  // gh exits 0 when nothing matched, so any other exit is an error; grep and rg exit 1 for no match.
+  const isGh = segments[0]?.[0]?.split('/').pop() === 'gh'
   const exit = /^\s*Exit code (\d+)/m.exec(text)
-  const code = exit ? Number(exit[1]) : isError ? 1 : 0
-  const body = text
-    .replace(/^\s*Exit code \d+\s*$/m, '')
-    // The placeholder the model reads for a command that printed nothing.
-    .replace(/^\s*\([^()\n]*\bno (?:output|content)\)\s*$/im, '')
-    .trim()
+  const tail = withoutTrailingEcho(
+    segments,
+    text
+      .replace(/^\s*Exit code \d+\s*$/m, '')
+      // The placeholder the model reads for a command that printed nothing.
+      .replace(/^\s*\([^()\n]*\bno (?:output|content)\)\s*$/im, ''),
+  )
+  const body = tail.body
+  const code = tail.status ?? (exit ? Number(exit[1]) : isError ? 1 : 0)
 
-  if (code >= 2 || (FAILURE.test(body) && !/^\S+:\d+:/m.test(body))) return { outcome: 'failed', paths: [], patterns }
+  if (code >= (isGh ? 1 : 2) || (isGh && GH_FAILURE.test(body)) || (FAILURE.test(body) && !/^\S+:\d+:/m.test(body))) {
+    return { outcome: 'failed', paths: [], patterns }
+  }
   if (/^No (?:files|matches) found/i.test(body) || body === '') return { outcome: 'empty', paths: [], patterns }
   // GitHub's: `gh search` on a terminal, with `--json`, or `gh api search/...`.
   if (/^no \w+ (?:results )?matched your search/i.test(body) || body === '[]' || /"total_count"\s*:\s*0\b/.test(body)) {
     return { outcome: 'empty', paths: [], patterns }
   }
-  const command = typeof record.command === 'string' ? record.command : ''
   if (/\|\s*wc\s+-l\s*$/.test(command) && body === '0') return { outcome: 'empty', paths: [], patterns }
 
   const paths: string[] = []
@@ -511,6 +523,82 @@ export function parseLocalOutcome(tool: string, args: unknown, text: string, isE
     else if (/^[^\s:]+$/.test(trimmed) && isFileLike(trimmed)) paths.push(trimmed)
   }
   return { outcome: 'found', paths: [...new Set(paths)], patterns }
+}
+
+// A search's output without what its trailing `echo`/`printf` steps printed (`; echo
+// "exit=$?"`, `; echo ---`), which reports on the search and is none of its results. Those
+// steps print the last lines, so they are matched from the end, each once, up to the first
+// line that differs. A `$?` printed by the step right after the search is its exit code.
+function withoutTrailingEcho(segments: string[][], output: string): { body: string; status: number | null } {
+  let first = segments.length
+  while (first > 1 && isEchoStep(segments[first - 1]!)) first--
+  const lines = output.trimEnd().split('\n')
+  let end = lines.length
+  let status: number | null = null
+  // Only `search; echo …` reports the search's `$?`: after a pipe it is the pipe's last command's.
+  const expected = segments.slice(first).flatMap((words, at) => echoedLines(words).map(line => ({ line, isSearchStatus: at === 0 && first === 1 })))
+  for (const { line, isSearchStatus } of expected.reverse()) {
+    while (end > 0 && lines[end - 1]!.trim() === '') end--
+    const match = line && end > 0 ? line.exec(lines[end - 1]!.trim()) : null
+    if (!match) break
+    if (isSearchStatus && match.groups?.status !== undefined) status = Number(match.groups.status)
+    end--
+  }
+  return { body: lines.slice(0, end).join('\n').trim(), status }
+}
+
+function isEchoStep(words: string[]): boolean {
+  const name = words[0]!.split('/').pop()
+  return name === 'echo' || (name === 'printf' && words[1] !== undefined)
+}
+
+// The lines one `echo`/`printf` step prints, each as a pattern; null for a line that could
+// be anything (`echo $x`). Blank lines are left out: blank output lines are skipped anyway.
+function echoedLines(words: string[]): (RegExp | null)[] {
+  if (words[0]!.split('/').pop() === 'printf') {
+    const values = words.slice(2)
+    let conversion = 0
+    return words[1]!.split(/\\n|\n/).flatMap(line => {
+      const parts = line.split(/(%%|%[-+ #0-9.]*[a-zA-Z]|\$\([^)]*\)|\$\{[^}]*\}|\$[?#@*$!\w]+)/)
+      const pattern = linePattern(parts.map((part, at) => {
+        if (at % 2 === 0 || part === '%%') return { text: part === '%%' ? '%' : part }
+        if (!part.startsWith('%')) return { any: true }
+        return values[conversion++] === '$?' ? { status: true } : { any: true }
+      }))
+      return pattern === undefined ? [] : [pattern]
+    })
+  }
+  const args = words.slice(1)
+  let interprets = false
+  while (args.length > 0 && /^-[neE]+$/.test(args[0]!)) interprets ||= args.shift()!.includes('e')
+  return args
+    .join(' ')
+    .split(interprets ? /\\n|\n/ : '\n')
+    .flatMap(line => {
+      const parts = line.split(/(\$\([^)]*\)|\$\{[^}]*\}|\$[?#@*$!\w]+)/)
+      const pattern = linePattern(parts.map((part, at) => (at % 2 === 0 ? { text: part } : part === '$?' ? { status: true } : { any: true })))
+      return pattern === undefined ? [] : [pattern]
+    })
+}
+
+// A printed line's pattern from its pieces: literal text, a value that could be anything, or
+// the exit code `$?` (a number, the first one captured as `status`). Spaces may be dropped,
+// as an empty value leaves them at the line's ends. Undefined for a blank line.
+function linePattern(pieces: ({ text: string } | { any: true } | { status: true })[]): RegExp | null | undefined {
+  const literal = pieces.map(piece => ('text' in piece ? piece.text : '')).join('').trim()
+  if (pieces.every(piece => 'text' in piece) && literal === '') return undefined
+  if (literal === '' && !pieces.some(piece => 'status' in piece)) return null
+  let hasStatus = false
+  const source = pieces
+    .map(piece => {
+      if ('text' in piece) return piece.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s*')
+      if ('any' in piece) return '.*'
+      if (hasStatus) return '\\d+'
+      hasStatus = true
+      return '(?<status>\\d+)'
+    })
+    .join('')
+  return new RegExp(`^\\s*${source}\\s*$`)
 }
 
 // A word that names a file: a path or a name with an extension.
@@ -724,10 +812,10 @@ export type LedgerEvent =
       // The workspace repository of the path, and for an edit the identifiers it brought in.
       repo?: string | null
       words?: string[]
-      // A remote repository's file (repositoryId) read without a checkout, and the lines
-      // the read printed: a remote hit comes without a snippet, so its definitions are
-      // taken from what Claude read of it.
+      // A remote repository's file (repositoryId) read without a checkout.
       remote?: string
+      // The lines a read through GitHub printed: a `--git-remote-url` hit comes without a
+      // snippet, so its definitions are taken from what Claude read of it.
       lines?: string[]
     }
 
@@ -833,7 +921,7 @@ export function reduce(ledger: JbLedger, event: LedgerEvent): { ledger: JbLedger
             steps.push(trailUse(event, file))
             const use = mergeUse(file.use, event.detail, file)
             if (!sameUse(use, file.use)) next = { ...next, use }
-            const read = event.remote && event.lines ? definitions(event.lines.map(line => line.trim())) : []
+            const read = event.lines ? definitions(event.lines.map(line => line.trim())) : []
             const fresh = read.filter(name => !(file.defines ?? []).includes(name))
             if (fresh.length > 0) next = { ...next, defines: [...(file.defines ?? []), ...fresh].slice(0, MAX_DEFINES * 3) }
           }

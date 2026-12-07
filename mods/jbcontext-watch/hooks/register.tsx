@@ -36,6 +36,7 @@ import {
   type Workspace,
   type WorkspaceRepo,
   baseName,
+  checkedOutPath,
   cleanDir,
   declaredEntries,
   placeElsewhere,
@@ -828,6 +829,20 @@ function effectEvent(
   }
   // A remote repository's file read through `gh api` or a GitHub URL.
   const remote = role === 'read' ? remoteRead(tool, e) : null
+  const checkedOut = remote ? checkedOutPath(workspace, repoKey, remote.key, remote.path) : null
+  if (remote && checkedOut) {
+    return {
+      type: 'use',
+      path: checkedOut.path,
+      startSeq,
+      doneSeq,
+      detail: { kind: 'read', start: remote.start, end: remote.end, isPartial: remote.isPartial },
+      id: typeof e.tool_use_id === 'string' ? e.tool_use_id : null,
+      tool: tool === 'Bash' ? 'gh' : tool,
+      repo: checkedOut.repo,
+      lines: remoteText(tool, outcome).split('\n').slice(0, MAX_REMOTE_LINES),
+    }
+  }
   if (remote) {
     return {
       type: 'use',
