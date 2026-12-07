@@ -31,7 +31,8 @@ Every step you take and every line you print is sent again with each later step,
 
 - Open the files the search results point at, starting with the top hits, and open them together in one command (for example several `sed -n` ranges joined with `;`). Prefer files the results list over paths you guess from directory names.
 - Snippets show line numbers (`83| ...`). When a snippet shows the code you need, print a range around it (`sed -n '<first-40>,<last+80>p' <file>`) instead of the whole file. If the range is not enough, print the whole file once.
-- Once you know which file to change and what to change in it, stop exploring: read only what the change depends on (a function it calls, a type it uses, an existing test), then edit.
+- Test files are the exception: in a test file you will extend or whose tests cover the change, read the class setup and the existing tests of the same feature, starting from the top of the class, to see what the tests already assert.
+- Before you edit, make sure you have found every place the change must reach: other objects of the same kind that are set up together (a second build type or configuration, another overload, an interface and its implementations) and the callers the existing tests exercise. Then read only what the change depends on (a function it calls, a type it uses, an existing test) and edit.
 - Do not search again to confirm a hit you already have. Search again only when the results did not point at the code.
 
 ## Subagent: `context_explorer`
