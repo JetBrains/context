@@ -1278,22 +1278,36 @@ function lineSpan(lines: { start: number; end: number }): string {
   return lines.start === lines.end ? `${lines.start}` : `${lines.start}-${lines.end}`
 }
 
+// The marks lines start with. Like every character the mod draws, each is in WGL4 (Windows
+// Glyph List 4), the set nearly every font has, coding fonts included; a mark outside it is
+// drawn from a fallback font, in a shape that varies by terminal (`↳`, `⇄`, `✎`, `▸`, `✗`).
+export const MARK = {
+  effects: '└',
+  miss: '×',
+  near: '○',
+  search: '●',
+  read: '›',
+  edit: '±',
+  meaning: '≈',
+  cross: '↔',
+} as const
+
 // The trail as lines: one per local search, the search, one per use, then the files it
 // found by meaning.
 export function describeTrail(trail: SearchTrail): TrailLine[] {
   const out: TrailLine[] = []
   for (const step of trail.before) {
     if (step.outcome === 'empty') {
-      out.push({ kind: 'miss', mark: '✗', text: clip(step.label), note: 'nothing found' })
+      out.push({ kind: 'miss', mark: MARK.miss, text: clip(step.label), note: 'nothing found' })
       continue
     }
     const named = step.files === 0 ? 'output' : plural(step.files, 'file')
     const notTarget = trail.target && !step.sample.includes(trail.target) ? `, not ${trail.target}` : ''
-    out.push({ kind: 'near', mark: '○', text: clip(step.label), note: `${named}${notTarget}` })
+    out.push({ kind: 'near', mark: MARK.near, text: clip(step.label), note: `${named}${notTarget}` })
   }
   out.push({
     kind: 'search',
-    mark: '●',
+    mark: MARK.search,
     text: `jbcontext search "${clip(trail.query, MAX_LABEL - 20)}"`,
     note: `${plural(trail.hitCount, 'hit')} in ${plural(trail.fileCount, 'file')}`,
   })
@@ -1302,13 +1316,13 @@ export function describeTrail(trail: SearchTrail): TrailLine[] {
     const hit = `hit #${use.rank}${use.hit ? `, lines ${lineSpan(use.hit)}` : ''}`
     out.push({
       kind: 'use',
-      mark: use.kind === 'edit' ? '✎' : '▸',
+      mark: use.kind === 'edit' ? MARK.edit : MARK.read,
       text: `${use.tool} ${use.path}${where}`,
       note: use.exact ? `${hit} · on the hit` : hit,
     })
   }
   for (const path of trail.meaning) {
-    out.push({ kind: 'meaning', mark: '≈', text: path, note: 'no word of the query in its path or snippet' })
+    out.push({ kind: 'meaning', mark: MARK.meaning, text: path, note: 'no word of the query in its path or snippet' })
   }
   for (const one of trail.cross ?? []) {
     const names = one.words.join(', ')
@@ -1316,7 +1330,7 @@ export function describeTrail(trail: SearchTrail): TrailLine[] {
       one.level === 'defined'
         ? `defines ${names}${one.into ? `, now used in ${one.into}` : ', where searches for it came up empty'}`
         : `${CROSS_TEXT[one.level]} (${one.repo})`
-    out.push({ kind: 'cross', mark: '⇄', text: one.path, note })
+    out.push({ kind: 'cross', mark: MARK.cross, text: one.path, note })
   }
   return out
 }
@@ -1346,7 +1360,7 @@ export function describeEffects(effects: SearchEffects): string | null {
   if (effects.byMeaning) parts.push('found by meaning, not by name')
   if (effects.exactLines) parts.push('exact lines')
   if (effects.filesChanged >= 2) parts.push(`${effects.filesChanged} files changed`)
-  return parts.length === 0 ? null : `↳ ${parts.join(' · ')}`
+  return parts.length === 0 ? null : `${MARK.effects} ${parts.join(' · ')}`
 }
 
 // The band's line: what this turn's searches achieved, or null when nothing yet.

@@ -141,16 +141,16 @@ test('umbrella: a hit in another checkout read, then its definition used here, t
     use('service-a/src/Client.kt', EDIT, 13, ['RetryBackoff', 'nextDelay']),
     use('libs/lib-c/src/RetryBackoff.kt', EDIT, 15),
   ])
-  expect(seen[2]).toMatch(/^↳ read in another repo \(lib-c\)/)
-  expect(seen[3]).toMatch(/^↳ defined in another repo \(lib-c\)/)
-  expect(seen[4]).toMatch(/^↳ changed in another repo \(lib-c\)/)
+  expect(seen[2]).toMatch(/^└ read in another repo \(lib-c\)/)
+  expect(seen[3]).toMatch(/^└ defined in another repo \(lib-c\)/)
+  expect(seen[4]).toMatch(/^└ changed in another repo \(lib-c\)/)
   expect(counts.crossRepo).toBe(1)
   expect(describeTurnEffects({ ...ZERO_COUNTS, crossRepo: 1 })).toBe('jbcontext delivered: 1 from another repo')
   expect(badges.s?.cross).toEqual({ level: 'changed', repos: ['lib-c'] })
 
   const lines = describeTrail(trailOf(ledger.searches.find(one => one.id === 's')!))
   expect(lines.filter(line => line.kind === 'cross')).toEqual([
-    { kind: 'cross', mark: '⇄', text: 'libs/lib-c/src/RetryBackoff.kt', note: 'changed in another repo (lib-c)' },
+    { kind: 'cross', mark: '↔', text: 'libs/lib-c/src/RetryBackoff.kt', note: 'changed in another repo (lib-c)' },
   ])
 })
 
@@ -165,7 +165,7 @@ test('umbrella: with nothing read before the search, the first edit is home; ide
     search('s', 'retry configuration defaults'),
     use('service-a/src/Main.kt', EDIT, 11, ['RetryBackoff']),
   ])
-  expect(seen[1]).toMatch(/^↳ defined in another repo \(lib-c\)/)
+  expect(seen[1]).toMatch(/^└ defined in another repo \(lib-c\)/)
   const lines = describeTrail(trailOf(ledger.searches[0]!))
   expect(lines.filter(line => line.kind === 'cross').map(line => `${line.text}: ${line.note}`)).toEqual([
     'libs/lib-c/src/RetryBackoff.kt: defines RetryBackoff, now used in service-a/src/Main.kt',
@@ -179,7 +179,7 @@ test('umbrella: a name grep could not find here, defined in another checkout the
     search('s', 'how do retries back off between attempts'),
     use('libs/lib-c/src/RetryBackoff.kt', READ, 11),
   ])
-  expect(seen[3]).toMatch(/^↳ defined in another repo \(lib-c\)/)
+  expect(seen[3]).toMatch(/^└ defined in another repo \(lib-c\)/)
   expect(describeTrail(trailOf(ledger.searches[0]!)).find(line => line.kind === 'cross')?.note).toBe('defines RetryBackoff, where searches for it came up empty')
 })
 

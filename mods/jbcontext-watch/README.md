@@ -6,10 +6,10 @@ A Claude Code mod that shows what `jbcontext` is doing in the repository you wor
 
 | Where | What |
 |---|---|
-| Status line, always | Whether search can use the remote index, and once measured, the session's share of exploring done through jbcontext: `jbcontext · remote index ✓ · session: 4% of exploring via jbcontext`. Otherwise `jbcontext ✗ repository not indexed` or `jbcontext ✗ <reason>`. |
+| Status line, always | Whether search can use the remote index, and once measured, the session's share of exploring done through jbcontext: `jbcontext · remote index ok · session: 4% of exploring via jbcontext`. Otherwise `jbcontext × repository not indexed` or `jbcontext × <reason>`. |
 | Spinner, while a jbcontext call runs | The query, `Searching jbcontext: "where is the stats writer"…`, then briefly the result, `jbcontext: 12 hits in 1.4s`. |
 | Band above the prompt, while Claude works | Once the turn has called jbcontext: `this turn: 14 exploration calls · 2 via jbcontext (12 hits)` and `jbcontext delivered: 1 found after empty greps · 2 at the exact lines`. Also `indexing...` during `jbcontext index`, index problems, and errors from the last hour. After the turn, it lists the searches that delivered; click one to jump to it. |
-| Under a search's row | What that search achieved: `↳ found after 3 empty greps · exact lines · 2 files changed`. ctrl+o shows how: the searches before it and the reads and edits of its hits. |
+| Under a search's row | What that search achieved: `└ found after 3 empty greps · exact lines · 2 files changed`. ctrl+o shows how: the searches before it and the reads and edits of its hits. |
 | Below the answer | After a turn that called jbcontext: `jbcontext · 2 calls, 4% of this session’s exploring tokens (8.1M in 51s)`. The last one stands as the session's summary. |
 | `/jbcontext` pane | Index snapshots against HEAD, this session's figures and cost, today's tokens and $ saved in this repository, and the latest searches and errors. |
 
@@ -50,7 +50,7 @@ A search with `--project-path` outside the workspace gets no credit. The band co
 
 ## Index status
 
-The status line reports the remote index only: the snapshots `jbcontext index` uploaded, or the on-device index with `runtime.storage local`. `✓` means search can answer from a snapshot, whether it is HEAD's, an older commit's or another branch's. Search also covers commits not indexed yet and uncommitted edits, through the local overlay `jbcontext watch` keeps. `jbcontext status` doesn't report that overlay yet, so a snapshot of another commit is shown as a fact, not a warning.
+The status line reports the remote index only: the snapshots `jbcontext index` uploaded, or the on-device index with `runtime.storage local`. `ok` means search can answer from a snapshot, whether it is HEAD's, an older commit's or another branch's. Search also covers commits not indexed yet and uncommitted edits, through the local overlay `jbcontext watch` keeps. `jbcontext status` doesn't report that overlay yet, so a snapshot of another commit is shown as a fact, not a warning.
 
 ## Where the data comes from
 

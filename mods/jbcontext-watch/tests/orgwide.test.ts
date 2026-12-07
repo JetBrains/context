@@ -150,7 +150,7 @@ test('org-wide: an empty GitHub search, a remote hit read through gh at its line
     remoteSearch('s', 10),
     remoteUse('src/billing/RetryBackoff.kt', 11, 1, 40),
   ])
-  expect(describeEffects(badges.s!)).toBe('↳ read in another repo (billing) · found after 1 empty GitHub search')
+  expect(describeEffects(badges.s!)).toBe('└ read in another repo (billing) · found after 1 empty GitHub search')
   // A use of a name the file Claude read defines, in an edit of this checkout.
   const after = run([
     github('empty', 1),
@@ -158,16 +158,16 @@ test('org-wide: an empty GitHub search, a remote hit read through gh at its line
     remoteUse('src/billing/RetryBackoff.kt', 11, 1, 40),
     { type: 'use', path: 'src/Client.kt', startSeq: 13, doneSeq: 14, detail: { kind: 'edit', hunks: [], oldLines: [] }, repo: 'widgets', words: ['RetryBackoff'] },
   ])
-  expect(describeEffects(after.badges.s!)).toMatch(/^↳ defined in another repo \(billing\) · found after 1 empty GitHub search/)
+  expect(describeEffects(after.badges.s!)).toMatch(/^└ defined in another repo \(billing\) · found after 1 empty GitHub search/)
   expect(counts).toMatchObject({ crossRepo: 1, afterGithub: 1 })
   expect(describeTurnEffects({ ...ZERO_COUNTS, crossRepo: 1, afterGithub: 1 })).toBe('jbcontext delivered: 1 found after empty GitHub searches · 1 from another repo')
 
   const lines = describeTrail(trailOf(ledger.searches[0]!))
   expect(lines.map(line => `${line.mark} ${line.text} | ${line.note}`)).toEqual([
-    '✗ gh search code "retry delay" --owner acme | nothing found',
+    '× gh search code "retry delay" --owner acme | nothing found',
     '● jbcontext search "retry delay between billing attempts" | 2 hits in 2 files',
-    '▸ gh billing:src/billing/RetryBackoff.kt:1-40 | hit #1',
-    '⇄ billing:src/billing/RetryBackoff.kt | read in another repo (billing)',
+    '› gh billing:src/billing/RetryBackoff.kt:1-40 | hit #1',
+    '↔ billing:src/billing/RetryBackoff.kt | read in another repo (billing)',
   ])
 })
 
@@ -195,7 +195,7 @@ test('org-wide: a remote hit nobody read defines nothing (it has no snippet); on
     remoteUse('src/billing/RetryBackoff.kt', 11),
     { type: 'use', path: 'src/Client.kt', startSeq: 13, doneSeq: 14, detail: { kind: 'edit', hunks: [], oldLines: [] }, repo: 'widgets', words: ['RetryBackoff'] },
   ])
-  expect(describeEffects(read.badges.s!)).toBe('↳ defined in another repo (billing)')
+  expect(describeEffects(read.badges.s!)).toBe('└ defined in another repo (billing)')
 })
 
 test('a GitHub search: what it looked for, and where', () => {
@@ -254,5 +254,5 @@ test('a URL-only repository of the umbrella: its hit read through GitHub is read
   const hits = parseSearchOutput(output)!.hits.map(hit => placeHit(hit, umbrella))
   const search: LedgerEvent = { type: 'search', id: 's', loop: 'main', doneSeq: 10, query: 'retry delay', hits, repoKey: null, cwdRepo: null }
   const { badges } = run([search, remoteUse('src/billing/RetryBackoff.kt', 11)])
-  expect(describeEffects(badges.s!)).toMatch(/^↳ read in another repo \(billing\)/)
+  expect(describeEffects(badges.s!)).toMatch(/^└ read in another repo \(billing\)/)
 })

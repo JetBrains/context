@@ -115,7 +115,7 @@ const MAX_TRAILS = 200
 // Rows of a page of the band's list, each a click to its search; ‹ prev and next › turn pages.
 const DELIVERIES_PER_PAGE = 3
 // The keys that turn its pages from the prompt, no focus needed: the engine actions bound to
-// alt+↑ / alt+↓ (⌥ on Mac) and ctrl+↑ / ctrl+↓ (taken by macOS for Mission Control), which
+// alt+↑ / alt+↓ (option on Mac) and ctrl+↑ / ctrl+↓ (taken by macOS for Mission Control), which
 // only the diff panel handles; elsewhere a Button naming them takes the chord.
 const PAGE_PREV_ACTION = 'app:diffFileListUp'
 const PAGE_NEXT_ACTION = 'app:diffFileListDown'
@@ -1236,7 +1236,7 @@ export const register: Register = on => {
         )}
         {shown.length > 0 && (
           <Text dimColor wrap="truncate-end">
-            {`click a row to go to its search${pages > 1 ? ' · more: click ‹ prev / next ›, or alt+↑ / alt+↓ (⌥ on Mac)' : ''}`}
+            {`click a row to go to its search${pages > 1 ? ' · more: click ‹ prev / next ›, or alt+↑ / alt+↓ (option on Mac)' : ''}`}
           </Text>
         )}
         {isIndexShown && (

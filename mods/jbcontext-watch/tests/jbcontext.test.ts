@@ -24,6 +24,7 @@ import {
   touchesJbcontext,
 } from '../hooks/model'
 import type { JbError, JbSearch, JbView } from '../types'
+import { outsideWgl4 } from './wgl4'
 
 const NOW = Date.parse('2026-10-07T10:00:00Z')
 const HEAD = 'a6f44ddb12b8657bd682019566d0f3ff7449f590'
@@ -245,24 +246,27 @@ test('the status line says shortly whether search can use the index, and the ses
     updatedAt: 0,
     ...fields,
   })
-  expect(statusLine(view({}))).toBe('jbcontext · remote index ✓')
-  expect(statusLine(view({ storage: 'local' }))).toBe('jbcontext · on-device index ✓')
+  expect(statusLine(view({}))).toBe('jbcontext · remote index ok')
+  expect(statusLine(view({ storage: 'local' }))).toBe('jbcontext · on-device index ok')
   // A view written before `storage` existed outlives a reload.
-  expect(statusLine(view({ storage: undefined as never }))).toBe('jbcontext · remote index ✓')
+  expect(statusLine(view({ storage: undefined as never }))).toBe('jbcontext · remote index ok')
   expect(statusLine(view({ indexingSince: NOW }))).toBe('jbcontext · indexing…')
   // Search answers from another commit's snapshot, or another branch's, by itself.
-  expect(statusLine(view({ index: { state: 'stale', branch: 'main', head: 'b', revision: 'a', at: NOW } }))).toBe('jbcontext · remote index ✓')
-  expect(statusLine(view({ index: { state: 'other', branch: 'feature', head: 'b', revision: 'a', at: NOW } }))).toBe('jbcontext · remote index ✓')
-  expect(statusLine(view({ index: { state: 'none', branch: 'main' } }))).toBe('jbcontext ✗ repository not indexed')
-  expect(statusLine(view({ index: { state: 'unavailable', reason: 'Token is expired' } }))).toBe('jbcontext ✗ Token is expired')
+  expect(statusLine(view({ index: { state: 'stale', branch: 'main', head: 'b', revision: 'a', at: NOW } }))).toBe('jbcontext · remote index ok')
+  expect(statusLine(view({ index: { state: 'other', branch: 'feature', head: 'b', revision: 'a', at: NOW } }))).toBe('jbcontext · remote index ok')
+  expect(statusLine(view({ index: { state: 'none', branch: 'main' } }))).toBe('jbcontext × repository not indexed')
+  expect(statusLine(view({ index: { state: 'unavailable', reason: 'Token is expired' } }))).toBe('jbcontext × Token is expired')
   expect(statusLine(view({ index: { state: 'unavailable', reason: 'not a git repository' } }))).toBe(undefined)
   expect(statusLine(view({ index: null }))).toBe(undefined)
   const session = { sessionId: 's', exploreTokens: 4_000, exploreMs: 1, exploreUsd: 1, totalUsd: 2, jbcontextCalls: 2, jbcontextTokens: 800 }
-  expect(statusLine(view({ session }))).toBe('jbcontext · remote index ✓ · session: 20% of exploring via jbcontext')
+  expect(statusLine(view({ session }))).toBe('jbcontext · remote index ok · session: 20% of exploring via jbcontext')
   expect(statusLine(view({ session: { ...session, jbcontextTokens: 10 } }))).toBe(
-    'jbcontext · remote index ✓ · session: <1% of exploring via jbcontext',
+    'jbcontext · remote index ok · session: <1% of exploring via jbcontext',
   )
-  expect(statusLine(view({ session: { ...session, jbcontextCalls: 0, jbcontextTokens: 0 } }))).toBe('jbcontext · remote index ✓')
+  expect(statusLine(view({ session: { ...session, jbcontextCalls: 0, jbcontextTokens: 0 } }))).toBe('jbcontext · remote index ok')
+  // Only WGL4 characters, which every terminal font has.
+  const lines = [{}, { indexingSince: NOW }, { index: { state: 'none', branch: 'main' } }, { index: { state: 'unavailable', reason: 'Token is expired' } }, { session }]
+  expect(outsideWgl4(lines.map(fields => statusLine(view(fields as never)) ?? '').join('\n'))).toEqual([])
   // No exploring tokens to take a share of: not `<1%`.
   expect(formatShare({ ...session, exploreTokens: 0, jbcontextTokens: 10 })).toBe('0%')
 })
@@ -327,7 +331,7 @@ test('during a turn: the spinner says what jbcontext searches, the band counts o
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
   await clock.settle()
-  expect(statuses.at(-1)).toBe('jbcontext · remote index ✓')
+  expect(statuses.at(-1)).toBe('jbcontext · remote index ok')
 
   const band = (isWorking: boolean) =>
     $.ui.mount({
@@ -420,6 +424,7 @@ test('during a turn: the spinner says what jbcontext searches, the band counts o
   expect(await pane.find({ text: /where is the stats writer/ })).toBeDefined()
   expect(await pane.find({ text: /air assistant button/ })).toBeUndefined()
   expect(await pane.find({ text: /1 more in other repositories/ })).toBeDefined()
+  expect(outsideWgl4((await pane.find({ text: /Latest searches/ }))?.text ?? '')).toEqual([])
   await pane.unmount()
 
   // An hour on the error is stale: a turn with no jbcontext call, in a repository whose
@@ -533,7 +538,7 @@ test('an older snapshot: the status line names the index, the band says nothing,
 
   await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
   await clock.settle()
-  expect(statuses.at(-1)).toBe('jbcontext · on-device index ✓')
+  expect(statuses.at(-1)).toBe('jbcontext · on-device index ok')
   // Search can use the branch's snapshot: nothing for the band to say; the pane says which.
   let ui = await mount('AbovePrompt')
   expect(await ui.find({ text: /^engine$/ })).toBeDefined()
@@ -548,7 +553,7 @@ test('an older snapshot: the status line names the index, the band says nothing,
   // Nothing indexed stops search: the band says so, and what fixes it.
   status = ran(JSON.stringify({ indices: [], storage: 'local' }))
   await clock.advance(120_000)
-  expect(statuses.at(-1)).toBe('jbcontext ✗ repository not indexed')
+  expect(statuses.at(-1)).toBe('jbcontext × repository not indexed')
   ui = await mount('AbovePrompt')
   expect(await ui.find({ text: /^on-device index: no snapshots for this repository; run `jbcontext index`$/ })).toBeDefined()
   await ui.unmount()
@@ -556,7 +561,7 @@ test('an older snapshot: the status line names the index, the band says nothing,
   // A failure to read the status is not about a snapshot: it carries no label.
   status = { value: { ...ran('').value, exitCode: 1, stdout: JSON.stringify({ message: 'Token is expired' }) } }
   await clock.advance(120_000)
-  expect(statuses.at(-1)).toBe('jbcontext ✗ Token is expired')
+  expect(statuses.at(-1)).toBe('jbcontext × Token is expired')
   ui = await mount('AbovePrompt')
   expect(await ui.find({ text: /^Token is expired$/ })).toBeDefined()
   await ui.unmount()
@@ -928,7 +933,7 @@ test('background measurements never hold a turn’s end, run one at a time, and 
   await $.turn.start({ text: 'where?', turnId: 't1' } as never)
   await $.tool.call({ tool: 'mcp__jbcontext__code_search', text: 'billing' } as never)
   expect((await end('t1')).text).toBe('jbcontext · 2 calls, 20% of this session’s exploring tokens (4K in 1m 15s)')
-  expect(statuses.at(-1)).toBe('jbcontext · remote index ✓ · session: 20% of exploring via jbcontext')
+  expect(statuses.at(-1)).toBe('jbcontext · remote index ok · session: 20% of exploring via jbcontext')
   expect(analyzeRuns).toBe(1)
 
   // Turns without a jbcontext call end at once though their measurement is held; the
@@ -958,10 +963,10 @@ test('background measurements never hold a turn’s end, run one at a time, and 
   sessionId = 'resumed'
   transcripts.resumed = response('r1', 100, toolUse('Read', { file_path: '/r/a.kt' }))
   const resumedAt = statuses.length
-  expect(statuses.at(-1)).toBe('jbcontext · remote index ✓')
+  expect(statuses.at(-1)).toBe('jbcontext · remote index ok')
   await clock.settle()
   expect(statuses.slice(resumedAt).filter(text => text?.includes('session:'))).toEqual([])
-  expect(statuses.at(-1)).toBe('jbcontext · remote index ✓')
+  expect(statuses.at(-1)).toBe('jbcontext · remote index ok')
   // The held one, and the one queued behind it: three asks during it queued one.
   expect(analyzeRuns).toBe(3)
 
@@ -980,7 +985,7 @@ test('background measurements never hold a turn’s end, run one at a time, and 
   await $.session.end({ reason: 'clear' } as never)
   sessionId = 'cleared'
   const clearedAt = statuses.length
-  expect(statuses.at(-1)).toBe('jbcontext · remote index ✓')
+  expect(statuses.at(-1)).toBe('jbcontext · remote index ok')
   held = null
   release()
   await clock.settle()
@@ -1194,7 +1199,7 @@ test('effects show under the search row and in the band, and survive a subagent 
   // The totals line gives way to its heading and a row per search.
   expect(await idle.find({ text: /^jbcontext delivered:$/ })).toBeDefined()
   expect(await idle.find({ text: /delivered: 1 found/ })).toBeUndefined()
-  expect(await idle.find({ text: /↳ found after 2 empty greps · exact lines · 2 files changed/ })).toBeDefined()
+  expect(await idle.find({ text: /└ found after 2 empty greps · exact lines · 2 files changed/ })).toBeDefined()
   expect(await idle.find({ text: /"where retries back off between attempts"/ })).toBeDefined()
   expect(await idle.find({ text: /click a row to go to its search/ })).toBeDefined()
   await idle.unmount()
@@ -1273,7 +1278,8 @@ test('after the turn the band lists 3 deliveries a page, p and n turn pages, a n
       .map(found => found.text.match(/"(\w+) query"/)?.[1])
   expect(await queries()).toEqual(['first', 'second', 'third'])
   expect(await ui.find({ text: /1–3 of 4/ })).toBeDefined()
-  expect(await ui.find({ text: /more: click ‹ prev \/ next ›, or alt\+↑ \/ alt\+↓ \(⌥ on Mac\)/ })).toBeDefined()
+  expect(await ui.find({ text: /more: click ‹ prev \/ next ›, or alt\+↑ \/ alt\+↓ \(option on Mac\)/ })).toBeDefined()
+  expect(outsideWgl4((await ui.find({ text: /jbcontext delivered/ }))?.text ?? '')).toEqual([])
   // No hotkeys: rows and pager are clicked, and keys stay the prompt's.
   expect(await ui.find({ text: /ctrl\+x|ctrl\+o|^\d: / })).toBeUndefined()
   expect((await ui.find({ key: "page:next" }))?.props).toMatchObject({ action: "app:diffFileListDown" })
@@ -1362,7 +1368,7 @@ test('an umbrella session: checkouts found below it, a hit in another one whose 
     component: 'ToolUse',
     props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false } as never,
   })
-  expect(await badge.find({ text: /↳ defined in another repo \(lib-c\)/ })).toBeDefined()
+  expect(await badge.find({ text: /└ defined in another repo \(lib-c\)/ })).toBeDefined()
   await badge.unmount()
   // An in-place shell edit of the hit there, run from the umbrella folder: changed in another repo.
   await $.tool.call({ tool: 'Bash', command: `perl -i -pe 'print "// note\\n" if $. == 5' libs/lib-c/src/RetryBackoff.kt` } as never)
@@ -1374,7 +1380,7 @@ test('an umbrella session: checkouts found below it, a hit in another one whose 
     component: 'ToolUse',
     props: { tool_use_id: searchId, tool: 'mcp__jbcontext__code_search', input: { text: 'x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
   })
-  expect(await row.find({ text: /↳ changed in another repo \(lib-c\) · .*exact lines · 2 files changed/ })).toBeDefined()
+  expect(await row.find({ text: /└ changed in another repo \(lib-c\) · .*exact lines · 2 files changed/ })).toBeDefined()
   expect(await row.find({ text: /perl libs\/lib-c\/src\/RetryBackoff\.kt:5/ })).toBeDefined()
   expect(await row.find({ text: /changed in another repo \(lib-c\)$/ })).toBeDefined()
   await row.unmount()
@@ -1432,7 +1438,7 @@ test('an umbrella session: a --git-remote-url search of a checkout here, its hit
       component: 'ToolUse',
       props: { tool_use_id: searchId, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
     })
-    const badge = (await mounted.find({ text: /↳/ }))?.text
+    const badge = (await mounted.find({ text: /└/ }))?.text
     const trail = (await mounted.find({ text: /defines RetryBackoff/ }))?.text
     await mounted.unmount()
     return { badge, trail }
@@ -1445,13 +1451,13 @@ test('an umbrella session: a --git-remote-url search of a checkout here, its hit
   await $.tool.call({ tool: 'Bash', command: 'jbcontext search --git-remote-url github.com/acme/lib-c "how do retries back off between attempts"' } as never)
   await $.tool.call({ tool: 'Bash', command: 'gh api repos/acme/lib-c/contents/src/RetryBackoff.kt -H "Accept: application/vnd.github.raw"' } as never)
   await clock.settle()
-  expect((await row()).badge).toMatch(/↳ read in another repo \(lib-c\)/)
+  expect((await row()).badge).toMatch(/└ read in another repo \(lib-c\)/)
 
   // What the GitHub read printed tells what the hit defines, as for a repository not checked out.
   await $.tool.call({ tool: 'Edit', file_path: '/u/service-a/src/Client.kt', old_string: 'class Client {}', new_string: 'class Client { val backoff = RetryBackoff(100) }' } as never)
   await clock.settle()
   const after = await row()
-  expect(after.badge).toMatch(/↳ defined in another repo \(lib-c\)/)
+  expect(after.badge).toMatch(/└ defined in another repo \(lib-c\)/)
   expect(after.trail).toMatch(/defines RetryBackoff, now used in service-a\/src\/Client\.kt/)
 })
 
@@ -1512,7 +1518,7 @@ test('org-wide: an empty GitHub search, a --git-remote-url search, its hit read 
     component: 'ToolUse',
     props: { tool_use_id: searchId, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: true } as never,
   })
-  expect(await row.find({ text: /↳ defined in another repo \(billing\) · found after 1 empty GitHub search$/ })).toBeDefined()
+  expect(await row.find({ text: /└ defined in another repo \(billing\) · found after 1 empty GitHub search$/ })).toBeDefined()
   expect(await row.find({ text: /gh search code "retry delay" --owner acme/ })).toBeDefined()
   expect(await row.find({ text: /gh billing:src\/billing\/RetryBackoff\.kt:1-40/ })).toBeDefined()
   expect(await row.find({ text: /defines RetryBackoff, now used in src\/Client\.kt/ })).toBeDefined()
@@ -1571,7 +1577,7 @@ test('GitHub searches with a trailing `echo "exit=$?"`: empty when gh printed no
       component: 'ToolUse',
       props: { tool_use_id: id, tool: 'Bash', input: { command: 'jbcontext search x' }, isRunning: false, isErrored: false, isInterrupted: false, isExpanded: false } as never,
     })
-    const text = (await mounted.find({ text: /↳/ }))?.text
+    const text = (await mounted.find({ text: /└/ }))?.text
     await mounted.unmount()
     return text
   }
@@ -1586,7 +1592,7 @@ test('GitHub searches with a trailing `echo "exit=$?"`: empty when gh printed no
   await $.tool.call({ tool: 'Bash', command: search } as never)
   await $.tool.call({ tool: 'Bash', command: read } as never)
   await clock.settle()
-  expect(await row(searchIds[0]!)).toMatch(/↳ read in another repo \(billing\) · found after 2 empty GitHub searches /)
+  expect(await row(searchIds[0]!)).toMatch(/└ read in another repo \(billing\) · found after 2 empty GitHub searches /)
 
   // The next turn, one of the two failed: only the other was an empty search.
   await $.turn.start({ text: 'again', turnId: 't2' } as never)
@@ -1605,7 +1611,7 @@ test('GitHub searches with a trailing `echo "exit=$?"`: empty when gh printed no
   await $.tool.call({ tool: 'Bash', command: 'jbcontext search --git-remote-url github.com/acme/widgets "zqxv client widget"; echo "exit=$?"' } as never)
   await $.tool.call({ tool: 'Bash', command: 'gh api repos/acme/widgets/contents/src/Client.kt -H "Accept: application/vnd.github.raw"' } as never)
   await clock.settle()
-  expect(await row(searchIds[2]!)).toMatch(/↳ found after 2 empty GitHub searches /)
+  expect(await row(searchIds[2]!)).toMatch(/└ found after 2 empty GitHub searches /)
 })
 
 test('no credit across sessions, nor for a --project-path search of a checkout elsewhere', async ($, on) => {
@@ -1756,6 +1762,6 @@ test('a search output too large to show inline is read whole from the file Claud
     component: 'ToolUse',
     props: { tool_use_id: searchId, tool: 'Bash', input: command, isRunning: false, isErrored: false, isInterrupted: false } as never,
   })
-  expect(await row.find({ text: /↳ exact lines/ })).toBeDefined()
+  expect(await row.find({ text: /└ exact lines/ })).toBeDefined()
   await row.unmount()
 })

@@ -394,13 +394,14 @@ export function indexNote(storage: IndexStorage | undefined): string {
 // exploring went through jbcontext, when any did.
 export function statusLine(view: JbView): string | undefined {
   const index = view.index
+  // `×` and `ok`, not `✗` and `✓`, which are outside WGL4 (see MARK in effects.ts).
   let head: string
   if (view.indexingSince !== null) head = 'jbcontext · indexing…'
   else if (index === null) return undefined
-  else if (index.state === 'none') head = 'jbcontext ✗ repository not indexed'
-  else if (index.state !== 'unavailable') head = `jbcontext · ${indexLabel(view.storage)} ✓`
+  else if (index.state === 'none') head = 'jbcontext × repository not indexed'
+  else if (index.state !== 'unavailable') head = `jbcontext · ${indexLabel(view.storage)} ok`
   else if (index.reason === 'not a git repository') return undefined
-  else head = `jbcontext ✗ ${index.reason.length > 60 ? `${index.reason.slice(0, 59)}…` : index.reason}`
+  else head = `jbcontext × ${index.reason.length > 60 ? `${index.reason.slice(0, 59)}…` : index.reason}`
 
   const session = view.session ?? null
   if (session === null || session.exploreTokens === 0 || session.jbcontextCalls === 0) return head

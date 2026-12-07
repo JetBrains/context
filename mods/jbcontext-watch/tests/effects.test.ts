@@ -2,6 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import {
   EMPTY_LEDGER,
+  MARK,
   ZERO_COUNTS,
   addToDay,
   classifyCall,
@@ -24,6 +25,7 @@ import {
 } from '../hooks/effects'
 import type { LedgerEvent, ParsedHit, UseDetail } from '../hooks/effects'
 import type { JbLedger } from '../types'
+import { outsideWgl4 } from './wgl4'
 
 const REPO = 'github.com/acme/widgets'
 
@@ -307,15 +309,32 @@ test('other repositories, subagents, repeated uses and the search lifetime', () 
 test('the badge and the band say what was achieved, nothing when nothing was', () => {
   expect(
     describeEffects({ afterEmpty: 3, byMeaning: false, exactLines: true, filesChanged: 2, usedFiles: 2 }),
-  ).toBe('↳ found after 3 empty greps · exact lines · 2 files changed')
+  ).toBe('└ found after 3 empty greps · exact lines · 2 files changed')
   expect(describeEffects({ afterEmpty: 0, byMeaning: true, exactLines: false, filesChanged: 1, usedFiles: 1 })).toBe(
-    '↳ found by meaning, not by name',
+    '└ found by meaning, not by name',
   )
   expect(describeEffects({ afterEmpty: 0, byMeaning: false, exactLines: false, filesChanged: 1, usedFiles: 1 })).toBe(null)
   expect(describeTurnEffects({ ...ZERO_COUNTS, afterEmpty: 1, exactLines: 2, multiFile: 1 })).toBe(
     'jbcontext delivered: 1 found after empty greps · 2 at the exact lines · 1 search → several files changed',
   )
   expect(describeTurnEffects({ ...ZERO_COUNTS, searches: 3, used: 2 })).toBe(null)
+})
+
+test('the marks, the badge and the band draw only WGL4 characters, which every terminal font has', () => {
+  expect(outsideWgl4(Object.values(MARK).join(''))).toEqual([])
+  const badge = describeEffects({
+    afterEmpty: 3,
+    afterGithub: 2,
+    byMeaning: true,
+    exactLines: true,
+    filesChanged: 2,
+    usedFiles: 2,
+    cross: { level: 'defined', repos: ['lib-c', 'billing', 'more'] },
+  } as never)
+  const band = describeTurnEffects({ ...ZERO_COUNTS, afterEmpty: 1, afterGithub: 1, byMeaning: 1, exactLines: 2, multiFile: 1, crossRepo: 1 })
+  expect(outsideWgl4(`${badge}\n${band}`)).toEqual([])
+  // What it guards against: the marks used before, each missing from common terminal fonts.
+  expect(outsideWgl4('↳⇄✎▸✗✓⌥')).toEqual(['↳', '⇄', '✎', '▸', '✗', '✓', '⌥'])
 })
 
 test('daily totals add up and keep the newest days', () => {
@@ -345,15 +364,16 @@ test('a trail tells the local searches before a search, what it returned, and th
     ['e1', 2, { start: 7, end: 7 }, null, false],
   ])
   expect(describeTrail(trail).map(line => `${line.mark} ${line.text} | ${line.note}`)).toEqual([
-    '✗ grep -rn BackoffSchedule src | nothing found',
+    '× grep -rn BackoffSchedule src | nothing found',
     '○ rg -l retry src | 2 files, not src/a.kt',
     '● jbcontext search "where is the backoff schedule" | 2 hits in 2 files',
-    '▸ Read src/a.kt:115-140 | hit #1, lines 120-122 · on the hit',
-    '✎ Edit src/b.kt:7 | hit #2',
+    '› Read src/a.kt:115-140 | hit #1, lines 120-122 · on the hit',
+    '± Edit src/b.kt:7 | hit #2',
     // Neither file shares a word with "backoff schedule".
     '≈ src/a.kt | no word of the query in its path or snippet',
     '≈ src/b.kt | no word of the query in its path or snippet',
   ])
+  expect(outsideWgl4(describeTrail(trail).map(line => `${line.mark} ${line.text} ${line.note}`).join('\n'))).toEqual([])
 
   // A whole-file read, and a use the badge already counted, still go on the trail.
   const path = 'src/stats/StatsWriter.kt'
