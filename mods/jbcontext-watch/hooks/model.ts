@@ -314,10 +314,22 @@ export function isJbcontextSearch(name: string, input: unknown): boolean {
   return /(?:^|[;&|(\n])\s*(?:\S*\/)?jbcontext\s+(?:--?\S+\s+)*search\b/.test(unquote(command))
 }
 
+// A jbcontext call that finds repositories, not code: a shell `jbcontext repos`, or the MCP
+// repository finder.
+export function isReposCall(tool: string, args: unknown): boolean {
+  const record = (args ?? {}) as Record<string, unknown>
+  return tool === 'Bash' ? /\bjbcontext\s+(?:--?\S+\s+)*repos\b/.test(unquote(String(record.command ?? ''))) : /repositor/i.test(tool)
+}
+
+// A stats search event of a repository lookup: its result count is of repositories, not
+// code hits (the CLI's own dashboard keeps these out of its search figures too).
+export function isRepositoryLookup(search: { kind: string }): boolean {
+  return search.kind === 'repositories'
+}
+
 // What the spinner says while a jbcontext call runs: `Searching jbcontext: "query"`.
 export function searchLabel(tool: string, args: unknown): string {
-  const record = (args ?? {}) as Record<string, unknown>
-  const isRepos = tool === 'Bash' ? /\bjbcontext\s+(?:--?\S+\s+)*repos\b/.test(unquote(String(record.command ?? ''))) : /repositor/i.test(tool)
+  const isRepos = isReposCall(tool, args)
   const query = searchQuery(tool, args)
   const verb = isRepos ? 'Finding repositories in jbcontext' : 'Searching jbcontext'
   return query ? `${verb}: "${query.length > 60 ? `${query.slice(0, 59)}…` : query}"` : verb

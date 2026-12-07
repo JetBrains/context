@@ -432,6 +432,67 @@ test('during a turn: the spinner says what jbcontext searches, the band counts o
   await quiet.unmount()
 })
 
+test('jbcontext repos: a call that finds repositories, not code hits, in the band, the spinner and the pane', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  // What the CLI writes: a repository lookup is a search event of its own kind, its count
+  // the repositories found. The code search's event lands beside it, listed first.
+  const event = (fields: Record<string, unknown>) => ({ type: 'search', timestamp: new Date(NOW + 500).toISOString(), clientType: 'CLI', durationMs: 300, success: true, projectRoot: '/repo', ...fields })
+  const stats = JSON.stringify({
+    date: '2026-10-07',
+    events: [
+      event({ searchKind: 'semantic', query: 'stats writer', repositoryUrls: ['github.com/acme/widgets'], resultCount: 12 }),
+      event({ searchKind: 'repositories', query: 'billing', repositoryUrls: [], resultCount: 20 }),
+    ],
+  })
+  on('fs.list', async () => ({ value: [{ name: '2026-10-07.json', kind: 'file' as const, size: stats.length, mtimeMs: NOW, isLink: false }] }))
+  on('fs.read', async () => ({ value: stats }))
+  on('fs.exists', async () => ({ value: true }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    const props = e.props as { message?: string | null; word?: string; suffix?: string }
+    return h(Text, {}, props.word !== undefined ? `${props.message ?? props.word}${props.suffix ?? ''}` : 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] !== 'git') return ran(STATUS)
+    if (e.argv.includes('remote')) return ran('git@github.com:acme/widgets.git\n')
+    return ran(e.argv.includes('--abbrev-ref') ? 'main\n' : `${HEAD}\n`)
+  })
+  on('tool.call', async () => ({ ref: 'r', result: {}, text: 'ok' }) as never)
+  const find = async (component: string, props: Record<string, unknown>, text: RegExp, requestId?: string) => {
+    const ui = await $.ui.mount({ plugin: 'jbcontext-watch', surface: 'terminal', component, ...(requestId ? { requestId } : {}), props } as never)
+    const found = (await ui.find({ text }))?.text
+    await ui.unmount()
+    return found
+  }
+  const band = () => find('AbovePrompt', { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 9 }, view: {} }, /this turn/)
+  const spinner = () => find('Spinner', { word: 'Thinking', message: null, suffix: '…', mode: 'tool-use' }, /./)
+
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'which repo has billing?', turnId: 't1' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'jbcontext repos billing' } as never)
+  await clock.settle()
+  // It takes the repository lookup's event, not the code search listed before it.
+  expect(await spinner()).toBe('jbcontext: 20 repositories in 0.3s')
+  expect(await band()).toMatch(/this turn: 1 exploration call · 1 via jbcontext \(0 hits\)/)
+
+  // The code search beside it keeps its own count.
+  await $.tool.call({ tool: 'Bash', command: 'jbcontext search "where is the stats writer"' } as never)
+  await clock.settle()
+  expect(await spinner()).toBe('jbcontext: 12 hits in 0.3s')
+  expect(await band()).toMatch(/this turn: 2 exploration calls · 2 via jbcontext \(12 hits\)/)
+
+  const pane = { title: 'jbcontext', bodyColumns: 120 }
+  expect(await find('Pane', pane, /billing/, 'jbcontext')).toMatch(/billing\s+20 repositories · CLI/)
+  expect(await find('Pane', pane, /stats writer/, 'jbcontext')).toMatch(/stats writer\s+12 hits · CLI/)
+})
+
 test('an older snapshot: the status line names the index, the band says nothing, the pane says which; no snapshot or a failure is on the band', async ($, on) => {
   mock.env(on, { HOME: '/home/dev' })
   const clock = mock.clock(on, { now: NOW })

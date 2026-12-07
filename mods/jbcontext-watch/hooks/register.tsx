@@ -63,6 +63,8 @@ import {
   indexLabel,
   indexNote,
   isJbcontextSearch,
+  isReposCall,
+  isRepositoryLookup,
   isWholeLine,
   mergeDays,
   normalizeRepo,
@@ -551,26 +553,31 @@ function searchKey(search: JbSearch): string {
 
 // How a jbcontext call went, from the search event the CLI or MCP server writes to the
 // stats files: read again a second later when it is not there yet.
-async function finishSearch($: EngineInterface, startedAt: number, isError: boolean, isRetry = false) {
+async function finishSearch($: EngineInterface, startedAt: number, isError: boolean, isRepos: boolean, isRetry = false) {
   await refreshStats($)
-  // Any repository's: an org-wide search names another. One credited to a call is not
-  // credited again to a call beside it.
-  const search = statsEvents.searches.find(one => one.at >= startedAt - 2_000 && !creditedSearches.has(searchKey(one)))
+  // Any repository's: an org-wide search names another. Of the call's own kind, a code
+  // search or a repository lookup, so the two run side by side never swap counts. One
+  // credited to a call is not credited again to a call beside it.
+  const search = statsEvents.searches.find(
+    one => one.at >= startedAt - 2_000 && isRepositoryLookup(one) === isRepos && !creditedSearches.has(searchKey(one)),
+  )
   if (search !== undefined) creditedSearches.add(searchKey(search))
   if (search === undefined && !isError && !isRetry) {
-    $.clock.after(1_000, () => void finishSearch($, startedAt, isError, true))
+    $.clock.after(1_000, () => void finishSearch($, startedAt, isError, isRepos, true))
     return
   }
   const now = await $.clock.now()
-  const seconds = (((search?.durationMs ?? null) ?? now - startedAt) / 1000).toFixed(1)
+  const seconds = ((search?.durationMs ?? now - startedAt) / 1000).toFixed(1)
+  const counted = (n: number) => (isRepos ? `${n} ${n === 1 ? 'repository' : 'repositories'}` : `${n} hit${n === 1 ? '' : 's'}`)
   const text =
     isError || search?.success === false
-      ? 'jbcontext search failed'
+      ? `jbcontext ${isRepos ? 'repository lookup' : 'search'} failed`
       : search?.results != null
-        ? `jbcontext: ${search.results} hit${search.results === 1 ? '' : 's'} in ${seconds}s`
+        ? `jbcontext: ${counted(search.results)} in ${seconds}s`
         : `jbcontext: done in ${seconds}s`
   await patchTurn($, turn => ({
-    jbcontextHits: turn.jbcontextHits + (search?.results ?? 0),
+    // Repositories found are no code hits: the call counts, its results don't.
+    jbcontextHits: turn.jbcontextHits + (isRepos ? 0 : (search?.results ?? 0)),
     result: { text, until: now + RESULT_SHOWN_MS },
   }))
   // Redraws the spinner once the outcome is due to go.
@@ -1091,7 +1098,7 @@ export const register: Register = on => {
       }
       if (label !== null) {
         await patchTurn($, turn => ({ searching: turn.searching === label ? null : turn.searching }))
-        if (!isRefused) void finishSearch($, startedAt, isError)
+        if (!isRefused) void finishSearch($, startedAt, isError, isReposCall(e.tool, e))
       }
       if (touch === 'index') await patch($, () => ({ indexingSince: null }))
       if (touch !== null && label === null) void refreshStats($)
@@ -1403,7 +1410,7 @@ export const register: Register = on => {
             {search.query}
             <Text dimColor>
               {'  '}
-              {search.results ?? '?'} hits · {search.client}
+              {search.results ?? '?'} {isRepositoryLookup(search) ? 'repositories' : 'hits'} · {search.client}
             </Text>
           </Text>
         ))}
