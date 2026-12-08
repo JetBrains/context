@@ -1,9 +1,9 @@
 {
   "$comment": [
     "Cell claude-code+claude-sonnet-5-5+medium of SWE-Bench-LG Private, exported from the Agentic Benchmark page on the run pair below.",
-    "jbcontext 0.9.19.1421 on the release channel, claude-code 2.1.318, flags --auto.",
+    "jbcontext 0.9.23.1883 on the release channel, claude-code 2.1.333, flags --auto.",
     "Warning: Missing metrics: turns, toolCalls — unavailable for comparison, not published.",
-    "The arm run WITHOUT jbcontext: TeamCity build #37, the baseline of this declared configuration.",
+    "The arm run WITHOUT jbcontext: TeamCity build #146, the baseline of this declared configuration.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "latencyMs: mean wall clock per task, from the run's trajectory analysis (avg_duration_seconds); the CLI reads it as explorationTime"
   ],
@@ -13,14 +13,14 @@
   "harness": "claude-code",
   "model": "claude-sonnet-5-5",
   "effort": "medium",
-  "taskCount": 522,
-  "resolvedRate": 0.4195,
+  "taskCount": 297,
+  "resolvedRate": 0.4377,
   "run": {
-    "pipeline": "https://jcp.internal.teamcity.cloud/buildConfiguration/Deployments_Meta_Emb_Idx_Eval_SwebenchLgPrivate/1851764",
-    "startedAt": "20261107T214722+0000"
+    "pipeline": "https://jcp.internal.teamcity.cloud/buildConfiguration/Deployments_Meta_Emb_Idx_Eval_SwebenchLgPrivate/2162256",
+    "startedAt": "20261201T002332+0000"
   },
   "metrics": {
-    "costUsd": 0.1143,
-    "latencyMs": 63144.0
+    "costUsd": 0.1215,
+    "latencyMs": 54391.0
   }
 }
