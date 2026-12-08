@@ -13,6 +13,9 @@ import {
   describeTurnEffects,
   diffBadges,
   absolutePath,
+  expandHome,
+  hasExpansion,
+  leadingCd,
   commandDir,
   shellEdits,
   introducedWords,
@@ -151,6 +154,7 @@ let appHome = ''
 let claudeHome = ''
 let tempHome = ''
 let cwd = ''
+let homeDir = ''
 let repoRoot = ''
 // The repositories `jbcontext search` covers from here, once discovered.
 let workspace: Workspace | null = null
@@ -760,7 +764,7 @@ function effectEvent(
 ): LedgerEvent | LedgerEvent[] | null {
   if ('deny' in outcome && outcome.deny !== undefined) return null
   // Where the call ran: a Bash command's leading `cd`, else the shell's directory.
-  const dir = commandDir(typeof e.command === 'string' ? e.command : null, shellDir)
+  const dir = commandDir(typeof e.command === 'string' ? e.command : null, shellDir, homeDir)
   const loop = typeof e.agentId === 'string' ? e.agentId : 'main'
   const text = typeof outcome.text === 'string' ? outcome.text : ''
   const tool = String(e.tool)
@@ -779,7 +783,7 @@ function effectEvent(
       seq: doneSeq,
       outcome: local.outcome,
       // A GitHub search's results are no files of this checkout.
-      paths: isGithub ? [] : localPathsInRepo(local.paths, command, root(), shellDir),
+      paths: isGithub ? [] : localPathsInRepo(local.paths, command, root(), shellDir, homeDir),
       ...(isGithub ? { source: 'github' as const } : {}),
       ...(github ? { github } : {}),
       patterns: local.patterns,
@@ -791,16 +795,21 @@ function effectEvent(
   if (role === 'search') {
     const parsed = parseSearchOutput(text)
     if (parsed === null || typeof e.tool_use_id !== 'string') return null
-    // `--git-remote-url` names the repository searched; else `--project-path` the checkout,
-    // and one outside the workspace has none of its files.
+    // `--git-remote-url` names the repository searched; else `--project-path` or a leading
+    // `cd` the checkout, and one outside the workspace has none of its files. Nor has one the
+    // mod can't locate, such as `$REPOS/billing`: no credit rather than a guessed place.
     const command = tool === 'Bash' ? String(e.command ?? '') : ''
     const remote = command ? remoteUrlOf(command) : null
     const project = command && !remote ? projectPathOf(command) : null
-    const projectDir = project === null ? null : absolutePath(project, dir ?? cwd)
+    const projectDir = project === null ? null : absolutePath(expandHome(project, homeDir), dir ?? cwd)
+    const cd = command ? leadingCd(command) : null
+    const named = projectDir ?? (cd === null ? null : dir)
     const searchDir = workspaceDir(projectDir ?? dir)
+    const isUnknown = [project, cd].some(path => path !== null && hasExpansion(expandHome(path, homeDir)))
+    const isElsewhere = isUnknown || (named !== null && workspaceDir(named) === null)
     const place = (hit: ParsedHit): ParsedHit => {
       if (remote) return placeRemoteHit(hit, remote, workspace)
-      if (projectDir !== null && searchDir === null) return placeElsewhere(hit, projectDir)
+      if (isElsewhere) return placeElsewhere(hit, named ?? project ?? cd ?? '')
       return placeHit(hit, workspace, searchDir ?? undefined)
     }
     return {
@@ -991,6 +1000,7 @@ export const register: Register = on => {
     cwd = e.cwd
     isInteractive = e.isInteractive
     const home = (await $.env.get('HOME')) ?? ''
+    homeDir = home
     const explicit = await $.env.get('JBCONTEXT_HOME')
     appHome = explicit && explicit.length > 0 ? explicit : `${home}/.jbcontext`
     const claudeConfig = await $.env.get('CLAUDE_CONFIG_DIR')

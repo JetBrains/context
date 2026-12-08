@@ -1696,6 +1696,76 @@ test('no credit across sessions, nor for a --project-path search of a checkout e
   expect(await badge(ids[3]!)).toBe(true)
 })
 
+test('a --project-path or cd the shell expands: ~ and $HOME followed, other variables given no credit', async ($, on) => {
+  mock.env(on, { HOME: '/home/dev' })
+  const clock = mock.clock(on, { now: NOW })
+  on('session.id', async () => ({ value: 'sess' }))
+  on('store.get', async () => ({ value: undefined }))
+  on('store.set', async () => ({ value: undefined }))
+  on('fs.list', async () => ({ value: [] }))
+  on('fs.exists', async () => ({ value: false }))
+  on('ui.panes', async () => ({ value: [] }))
+  on('session.start', async (_$, e) => ({ cwd: e.cwd }))
+  on('turn.start', async (_$, e) => ({ turnId: e.turnId }))
+  on('command.register', async (_$, e) => ({ value: { command: e.name } }))
+  on('ui.status', async () => ({ value: undefined }))
+  on('ui.render', async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return h(Text, {}, 'engine') as RenderElement
+  })
+  on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      if (e.argv.includes('--show-toplevel')) return ran('/home/dev/widgets\n')
+      if (e.argv.includes('--abbrev-ref')) return ran('main\n')
+      if (e.argv.includes('remote')) return ran('git@github.com:Acme/widgets.git\n')
+      return ran(`${HEAD}\n`)
+    }
+    return ran(STATUS)
+  })
+  const ids: string[] = []
+  on('tool.call', async (_$, e) => {
+    const call = e as unknown as Record<string, unknown>
+    if (e.tool === 'Bash' && String(call.command).includes('jbcontext search')) {
+      ids.push(String(call.tool_use_id))
+      return { ref: 1, result: { stdout: SEARCH_OUTPUT, stderr: '', interrupted: false }, text: SEARCH_OUTPUT } as never
+    }
+    return {
+      ref: 1,
+      result: { type: 'text', file: { filePath: call.file_path, content: '', numLines: 40, startLine: 240, totalLines: 900 } },
+      text: '...',
+    } as never
+  })
+  // Whether a search, then a partial read of widgets' file at its hit's lines, earns exact lines.
+  const exact = async (command: string) => {
+    await $.tool.call({ tool: 'Bash', command } as never)
+    await $.tool.call({ tool: 'Read', file_path: '/home/dev/widgets/src/billing/RetryPolicy.kt', offset: 240, limit: 40 } as never)
+    const row = await $.ui.mount({
+      plugin: 'jbcontext-watch',
+      surface: 'terminal',
+      component: 'ToolUse',
+      props: { tool_use_id: ids[ids.length - 1], tool: 'Bash', input: { command }, isRunning: false, isErrored: false, isInterrupted: false } as never,
+    })
+    const isExact = (await row.find({ text: /exact lines/ })) !== undefined
+    await row.unmount()
+    return isExact
+  }
+
+  await $.session.start({ cwd: '/home/dev/widgets', surface: 'terminal', isInteractive: true } as never)
+  await clock.settle()
+  await $.turn.start({ text: 'retries', turnId: 't1' } as never)
+  // The shell searched /home/dev/billing: the same path in widgets is another file.
+  expect(await exact('jbcontext search --project-path ~/billing "retry delay"')).toBe(false)
+  expect(await exact('jbcontext search --project-path $HOME/billing "retry delay"')).toBe(false)
+  expect(await exact('jbcontext search --project-path="${HOME}/billing" "retry delay"')).toBe(false)
+  expect(await exact('cd ~/billing && jbcontext search "retry delay"')).toBe(false)
+  // Where these point is unknown, so no credit rather than a guess.
+  expect(await exact('jbcontext search --project-path $REPOS/billing "retry delay"')).toBe(false)
+  expect(await exact('cd $REPOS/billing && jbcontext search "retry delay"')).toBe(false)
+  // Home-relative paths into this checkout search it.
+  expect(await exact('jbcontext search --project-path ~/widgets "retry delay"')).toBe(true)
+  expect(await exact('cd ~/widgets && jbcontext search "retry delay"')).toBe(true)
+})
+
 test('a search output too large to show inline is read whole from the file Claude Code kept it in', async ($, on) => {
   mock.env(on, { HOME: '/home/dev' })
   const clock = mock.clock(on, { now: NOW })

@@ -46,7 +46,7 @@ The first two go only to the first search of the turn that listed the file, and 
 
 **After GitHub searches.** A search also shows **found after N empty GitHub searches** when `gh search code|repos` or `gh api search/...` came up empty first. Only GitHub searches that covered the file's repository count: all of GitHub, or its owner or repository named by `--repo`, `--owner`, `repo:`, `org:` or `user:`. None of them may have found anything, and a single one must share a word with the query.
 
-A search with `--project-path` outside the workspace gets no credit. The band counts cross-repo help as `N from another repo`; ctrl+o lists the files and, for **defined**, the names.
+A search run outside the workspace, by `--project-path` or a leading `cd`, gets no credit. The mod follows `~` and `$HOME` in those paths as the shell does; a path behind any other variable, such as `$REPOS/billing`, gets no credit either, because where it points is unknown. The band counts cross-repo help as `N from another repo`; ctrl+o lists the files and, for **defined**, the names.
 
 ## Index status
 

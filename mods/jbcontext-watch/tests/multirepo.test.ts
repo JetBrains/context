@@ -6,6 +6,8 @@ import {
   shellEdits,
   absolutePath,
   commandDir,
+  expandHome,
+  hasExpansion,
   ZERO_COUNTS,
   definitions,
   describeEffects,
@@ -200,6 +202,26 @@ test("a call's directory: a leading cd, relative to the shell's own, else the sh
   expect(commandDir('cd /u && rg x', '/u/jaip_1/src')).toBe('/u')
   expect(commandDir('rg x', '/u/jaip_1')).toBe('/u/jaip_1')
   expect(absolutePath('../lib/a.kt', '/u/jaip_1/src')).toBe('/u/jaip_1/lib/a.kt')
+})
+
+test('a path the shell expands: the home directory followed, any other expansion left unknown', () => {
+  // The command as written, before the shell expanded it.
+  expect(expandHome('~/billing', '/home/dev')).toBe('/home/dev/billing')
+  expect(expandHome('~', '/home/dev/')).toBe('/home/dev')
+  expect(expandHome('$HOME/billing', '/home/dev')).toBe('/home/dev/billing')
+  expect(expandHome('${HOME}/billing', '/home/dev')).toBe('/home/dev/billing')
+  expect(expandHome('$HOMEDIR/billing', '/home/dev')).toBe('$HOMEDIR/billing')
+  expect(expandHome('a~b/~', '/home/dev')).toBe('a~b/~')
+  expect(expandHome('~/billing', null)).toBe('~/billing')
+  // A `$` in the home directory is a character, not a replacement pattern.
+  expect(expandHome('~/x', '/home/$&')).toBe('/home/$&/x')
+  expect(commandDir('cd ~/billing && jbcontext search "x"', '/home/dev/widgets', '/home/dev')).toBe('/home/dev/billing')
+  // What is left after expanding is unknown: where it points, the mod can't tell.
+  expect(hasExpansion('/home/dev/widgets/~user/billing')).toBe(true)
+  expect(hasExpansion('/home/dev/widgets/$REPOS/billing')).toBe(true)
+  expect(hasExpansion('/home/dev/widgets/`pwd`/billing')).toBe(true)
+  expect(hasExpansion('/home/dev/billing')).toBe(false)
+  expect(hasExpansion('/home/dev/a~b')).toBe(false)
 })
 
 test('following a hit into another checkout does not make it home: a later search there still counts', () => {

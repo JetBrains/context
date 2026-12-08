@@ -80,7 +80,7 @@ export function shellWords(command: string): string[][] {
 }
 
 // The directory a command's leading `cd <dir> &&` moves to, when it names one.
-function leadingCd(command: string): string | null {
+export function leadingCd(command: string): string | null {
   const match = /^\s*cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/.exec(command)
   return match ? (match[2] ?? match[3] ?? match[4] ?? null) : null
 }
@@ -666,11 +666,25 @@ export function normalizePath(path: string): string {
   return out.join('/') || '/'
 }
 
+// A path as the shell expands it: a leading `~`, `$HOME` or `${HOME}` made the home directory.
+// The mod reads commands as written, before the shell expands them.
+export function expandHome(path: string, home: string | null): string {
+  if (!home) return path
+  return path.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home.replace(/\/+$/, '') || '/')
+}
+
+// Whether a path still holds an expansion the mod can't follow: `~user`, another variable,
+// `$(...)` or a backtick. Where such a path points is unknown.
+export function hasExpansion(path: string): boolean {
+  return /(?:^|\/)~|[$`]/.test(path)
+}
+
 // The directory a shell command works in: its leading `cd`, against the shell's own
 // directory when relative, else the shell's directory; null when neither is known.
-export function commandDir(command: string | null, shellDir: string | null): string | null {
-  const cd = command ? leadingCd(command) : null
-  if (cd === null) return shellDir
+export function commandDir(command: string | null, shellDir: string | null, home: string | null = null): string | null {
+  const named = command ? leadingCd(command) : null
+  if (named === null) return shellDir
+  const cd = expandHome(named, home)
   if (cd.startsWith('/')) return normalizePath(cd)
   return shellDir ? normalizePath(`${shellDir}/${cd}`) : null
 }
@@ -682,8 +696,8 @@ export function absolutePath(path: string, dir: string | null): string {
 
 // A local search's paths as the repository names them, a leading `cd` and the shell's
 // directory honoured.
-export function localPathsInRepo(paths: string[], command: string | null, root: string, shellDir: string | null = null): string[] {
-  const dir = commandDir(command, shellDir)
+export function localPathsInRepo(paths: string[], command: string | null, root: string, shellDir: string | null = null, home: string | null = null): string[] {
+  const dir = commandDir(command, shellDir, home)
   return paths
     .map(path => absolutePath(path, dir))
     .map(path => toRepoPath(path, root))
