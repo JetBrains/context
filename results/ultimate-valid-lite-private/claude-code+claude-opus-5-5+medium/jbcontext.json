@@ -1,8 +1,8 @@
 {
   "$comment": [
     "Cell claude-code+claude-opus-5-5+medium of Ultimate Private, exported from the Agentic Benchmark page on the run pair below.",
-    "jbcontext 0.9.23.1883 on the release channel, claude-code 2.1.333, flags --auto.",
-    "The arm run WITH jbcontext: TeamCity build #168.",
+    "jbcontext 0.9.25.2113 on the release channel, claude-code 2.1.333, flags --auto.",
+    "The arm run WITH jbcontext: TeamCity build #232.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "turns: mean primary-agent steps per task, from the junie_primary_steps_avg build statistic",
     "toolCalls: mean tool calls per task, from the junie_number_tool_calls_avg build statistic",
@@ -16,15 +16,15 @@
   "effort": "medium",
   "integration": "--auto",
   "taskCount": 78,
-  "resolvedRate": 0.6538,
+  "resolvedRate": 0.6282,
   "run": {
-    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsUltimateSweBenchValidLiteOnlyPrivateWithSeedsEmbark/7776778",
-    "startedAt": "20261201T012932+0000"
+    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsUltimateSweBenchValidLiteOnlyPrivateWithSeedsEmbark/7836247",
+    "startedAt": "20261208T170334+0000"
   },
   "metrics": {
-    "costUsd": 0.241,
-    "turns": 8.87,
-    "toolCalls": 36.88,
-    "latencyMs": 143103.0
+    "costUsd": 0.2339,
+    "turns": 8.85,
+    "toolCalls": 37.78,
+    "latencyMs": 128090.0
   }
 }

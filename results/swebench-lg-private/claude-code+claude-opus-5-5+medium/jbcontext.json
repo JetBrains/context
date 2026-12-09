@@ -3,6 +3,7 @@
     "Cell claude-code+claude-opus-5-5+medium of SWE-Bench-LG Private, exported from the Agentic Benchmark page on the run pair below.",
     "jbcontext 0.9.21.1593 on the release channel, claude-code 2.1.322, flags --auto.",
     "Warning: Missing metrics: turns, toolCalls — unavailable for comparison, not published.",
+    "Warning: Older-run fallback: using build 1899093 instead of latest stable build 2277377; newer run pairs were excluded.",
     "The arm run WITH jbcontext: TeamCity build #99.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "latencyMs: mean wall clock per task, from the run's trajectory analysis (avg_duration_seconds); the CLI reads it as explorationTime"
