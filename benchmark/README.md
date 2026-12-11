@@ -88,15 +88,17 @@ To fix a gold list after a run (an agent found another valid file), edit `expect
 | Task time / cost | The measured session, from launch until the agent finishes; the warm-up is not included. Cost: Claude Code's own cost plus the hook's call (Claude), list prices × tokens (Codex). |
 | Warm read | Tokens the first model call read from cache. 0 means a cold start. |
 
-The report shows the change in task cost, exploration time and task time, then without vs. with phase bars (exploration, rest of session) for all tasks and per task, by cost or time. Details: the numbers, every run, the answers and the repository checks.
+The report shows the change in task cost, exploration time and task time, then without vs. with phase bars (exploration, rest of session) for all tasks and per task, by cost or time. Details: the numbers, every run, each task's question with its answers, and the repository checks.
 
 ## Results
 
 ```
-poc-results/<time>-<agent>-<model>/
-  config.json  checks.json  results.jsonl  report.html
+poc-results/<time>-<repo>-<agent>-<model>/
+  config.json  checks.json  results.jsonl  report.html  run.log
   runs/<template>/<arm>-<run>/  stream.jsonl  warmup.jsonl  metrics.json  diff.patch  transcripts/
 ```
+
+`run.log` is the detailed log to inspect when something goes wrong. It has everything the terminal shows, plus every command with its exit code and time, the output of failed commands, each session's steps and tool calls (with or without `--live`) and tracebacks. Each invocation appends to it, so a resumed run continues the same file. Credentials in URLs and common token formats are masked. `check --out <dir>` writes `check.log` the same way.
 
 ## Limits
 

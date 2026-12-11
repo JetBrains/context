@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
-"""Air Context PoC benchmark.
+"""Air Context PoC benchmark: runs task templates on a repository with and without Air Context and
+reports the difference. See README.md.
 
-Runs task templates against a repository with and without Air Context, headless, and reports how
-much of the agent's exploration Air Context saves.
-
-  poc-air-context.py check  <templates.json> --repo <url|clone> [--revision <ref>]   repository criteria; indexes and pins
-  poc-air-context.py run    <templates.json> --repo <url|clone> [options]            check, then both arms per task; report
-  poc-air-context.py report <results-dir>                                             rebuild report.html from saved results
-
-The templates file holds tasks only; the repository and revision come from --repo / --revision.
-
-Templates, results and every measured quantity are described in README.md ("PoC benchmark").
-Requires python3 >= 3.9 (standard library only), git, jbcontext, and the agent CLI (claude or codex).
+  poc-air-context.py check  <templates.json> --repo <url|clone> [--revision <ref>]
+  poc-air-context.py run    <templates.json> --repo <url|clone> [options]
+  poc-air-context.py report <results-dir>
 """
 
 from __future__ import annotations
@@ -32,16 +25,16 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 
 TOOL_VERSION = "1.0"
 
-# --- Repository criteria -----------------------------------------------------------------------
-# User-mode remote indexing limits (FileClusterBuilderLimits in the CLI): bigger repositories need
-# an org service account (`jbcontext --ci index`) or local storage.
+# --- Repository criteria
+# User-mode remote index limits; bigger repositories need `jbcontext --ci index`.
 REMOTE_MAX_KB = 1_000_000
 REMOTE_MAX_CLUSTERS = 50_000
-# Size estimate, the same way the CLI's ProjectSizeEstimator does it: source bytes / 40 = LOC.
+# LOC estimate, as the CLI makes it: source bytes / 40.
 BYTES_PER_LINE = 40
 MAX_SOURCE_FILE_BYTES = 5 * 1024 * 1024
 SKIP_DIRS = {"node_modules", "build", "out", "dist", "target", "venv", "__pycache__", "vendor", "Pods"}
@@ -51,16 +44,13 @@ BINARY_EXT = {
     "lib", "pyc", "woff", "woff2", "ttf", "otf", "eot", "mp3", "mp4", "mov", "avi", "wav", "ogg", "psd",
     "sketch", "fig", "db", "sqlite", "iso", "dmg", "pkg", "deb", "rpm", "keystore", "jks", "p12",
 }
-# Size classes by LOC, upper bounds, as Air Context's evaluations label repositories (XXS also needs < 15 MB).
+# Size classes by LOC (upper bounds); XXS also needs < 15 MB.
 SIZE_LABELS = [("XXS", 300_000), ("XS", 1_000_000), ("S", 2_000_000), ("M", 10_000_000), ("L", 24_000_000)]
 XXS_MAX_KB = 15_000
-# Below M, Air Context's cost and latency savings can be too small to see: the agent finds its way
-# around a smaller codebase quickly without search.
+# Below M, Air Context's savings can be too small to see.
 VISIBLE_FROM = "M"
 
-# Searches must see the pinned snapshot only: the local overlay is keyed by repository, not by
-# checkout, so uncommitted edits in another clone of the same repository would leak in. With the
-# overlay off, `index` also neither reuses a near snapshot nor takes the watch daemon from that clone.
+# Pinned snapshot only: the local overlay is per repository, so edits in another clone would leak in.
 OVERLAY_OFF = {"JBCONTEXT_DISABLE_LOCAL_OVERLAY": "1"}
 
 DEFAULT_WORKDIR = "~/air-context-poc/checkouts"
@@ -68,9 +58,8 @@ WARMUP_PROMPT = "hi"
 ARMS = ("with", "without")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
-# USD per 1M tokens: input, cache read, cache write (5 min), output. Public list prices, the same card
-# as the CLI's EstimatedModelPricing (fetched 2026-11-19). Claude Code reports its own cost, so for
-# Claude this only splits a session's cost into phases; Codex sessions are priced from it.
+# USD per 1M tokens: input, cache read, cache write (5 min), output. Splits Claude Code's own cost into
+# phases; Codex sessions are priced from it.
 PRICES = {
     "claude-fable-5-2": (8.0, 0.20, 10.0, 40.0),
     "claude-mythos-5-2": (8.0, 0.20, 10.0, 40.0),
@@ -97,10 +86,72 @@ class Fail(Exception):
     """A step failed; the message is meant for the user."""
 
 
-# --- Small helpers -----------------------------------------------------------------------------
+# --- Small helpers
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+# Detailed log (run.log / check.log): the terminal output plus commands, session steps and tracebacks.
+_LOG: dict = {}
+_SECRETS = [(re.compile(r"(://)[^/\s@]+@"), r"\1***@"),
+            (re.compile(r"\b(gh[pousr]_|github_pat_|sk-ant-|xox[abp]-)[A-Za-z0-9_-]{8,}"), r"\1***")]
+
+
+def redact(text: str) -> str:
+    for pat, rep in _SECRETS:
+        text = pat.sub(rep, text)
+    return text
+
+
+class _Tee:
+    """A terminal stream that also writes into the detailed log."""
+    def __init__(self, stream, f):
+        self.stream, self.f = stream, f
+
+    def write(self, s: str) -> int:
+        self.stream.write(s)
+        try:
+            self.f.write(redact(s))
+        except ValueError:
+            pass
+        return len(s)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        try:
+            self.f.flush()
+        except ValueError:
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+def start_log(path: str) -> None:
+    """Append this invocation to the log at path and mirror the terminal into it."""
+    if _LOG.get("path") == path:
+        return
+    f = open(path, "a", encoding="utf-8", buffering=1)
+    _LOG.update(path=path, f=f)
+    sys.stdout, sys.stderr = _Tee(sys.__stdout__, f), _Tee(sys.__stderr__, f)
+    f.write(redact(f"\n===== {dt.datetime.now().astimezone().isoformat(timespec='seconds')}  poc-air-context "
+                   f"{TOOL_VERSION}\nargv: {shlex.join(sys.argv)}\ncwd: {os.getcwd()}\n"
+                   f"python {platform.python_version()} on {platform.platform()}\n\n"))
+
+
+def detail(msg: str) -> None:
+    """A line for the detailed log only."""
+    f = _LOG.get("f")
+    if f:
+        try:
+            f.write(redact(f"[{time.strftime('%H:%M:%S')}] {msg}\n"))
+        except ValueError:
+            pass
+
+
+def indent(text: str, n: int = 4) -> str:
+    return "\n".join(" " * n + line for line in text.splitlines())
 
 
 def short_cmd(cmd: list[str]) -> str:
@@ -110,13 +161,19 @@ def short_cmd(cmd: list[str]) -> str:
 
 def run(cmd: list[str], cwd: str | None = None, env: dict | None = None, timeout: float | None = None,
         check: bool = True) -> subprocess.CompletedProcess:
+    t0 = time.monotonic()
+    where = f"  (in {cwd})" if cwd else ""
     try:
         p = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, errors="replace")
     except FileNotFoundError:
+        detail(f"$ {shlex.join(cmd)}{where} -> command not found")
         raise Fail(f"command not found: {cmd[0]}")
     except subprocess.TimeoutExpired:
+        detail(f"$ {shlex.join(cmd)}{where} -> timed out after {timeout:.0f} s")
         raise Fail(f"{short_cmd(cmd)} timed out after {timeout:.0f} s")
+    detail(f"$ {shlex.join(cmd)}{where} -> exit {p.returncode} in {time.monotonic() - t0:.1f} s"
+           + (f"\n{indent(tail(p, 4000))}" if p.returncode != 0 and tail(p) else ""))
     if check and p.returncode != 0:
         raise Fail(f"{short_cmd(cmd)} exited {p.returncode}: {tail(p)}")
     return p
@@ -190,7 +247,7 @@ def strip_ansi(s: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", s)
 
 
-# --- Pricing -----------------------------------------------------------------------------------
+# --- Pricing
 
 def price_for(model: str | None, prices: dict) -> tuple | None:
     if not model:
@@ -224,7 +281,7 @@ def codex_call_cost(usage: dict | None, model: str | None, prices: dict) -> floa
     return (fresh * p[0] + cached * p[1] + (usage.get("output_tokens") or 0) * p[3]) / 1e6
 
 
-# --- Templates ---------------------------------------------------------------------------------
+# --- Templates
 
 def load_templates(path: str) -> list[dict]:
     try:
@@ -267,7 +324,7 @@ def load_templates(path: str) -> list[dict]:
     return out
 
 
-# --- Repository, revision, checkout ------------------------------------------------------------
+# --- Repository, revision, checkout
 
 def resolve_source(repo: str) -> dict:
     """{"url": origin URL or None, "local": local clone path or None}."""
@@ -321,9 +378,7 @@ def repo_slug(src: dict) -> str:
 
 
 def prepare_checkout(workdir: str, src: dict, sha: str, depth: int) -> tuple[str, str]:
-    """A dedicated, clean checkout of sha with `origin` set (Air Context derives the repository id
-    from it). A local clone lends its objects (instant, full history up to sha) but none of its refs,
-    stash or working-tree edits, so the agent cannot find later commits or someone's fix in it."""
+    """A clean checkout of sha with origin set. A local clone lends only its objects, not its refs or edits."""
     path = os.path.join(os.path.realpath(os.path.expanduser(workdir)), f"{repo_slug(src)}-{sha[:12]}")
     if os.path.isdir(os.path.join(path, ".git")):
         head = git(["rev-parse", "HEAD"], cwd=path, check=False).stdout.strip()
@@ -354,7 +409,7 @@ def prepare_checkout(workdir: str, src: dict, sha: str, depth: int) -> tuple[str
             how = "fetched all branches"
     speed_up_git(path)
     git(["-c", "advice.detachedHead=false", "checkout", "-q", "--detach", sha], cwd=path, timeout=3600)
-    # No refs beyond HEAD: `git log --all` must not reach commits after the benchmark revision.
+    # No refs beyond HEAD, so `git log --all` cannot reach the fix.
     for ref in git(["for-each-ref", "--format=%(refname)"], cwd=path).stdout.split():
         git(["update-ref", "-d", ref], cwd=path)
     return path, how
@@ -373,8 +428,7 @@ def save_diff(path: str, dest: str) -> None:
 
 
 def speed_up_git(path: str) -> None:
-    """Untracked cache, plus git's file-system monitor where it is built in (macOS, Windows): on a
-    monorepo a status check drops from ~15 s to ~1 s and `reset --hard` from ~30 s to ~6 s."""
+    """Untracked cache and fsmonitor: status and reset get much faster on a monorepo."""
     git(["config", "core.untrackedCache", "true"], cwd=path, check=False)
     if sys.platform in ("darwin", "win32"):
         git(["config", "core.fsmonitor", "true"], cwd=path, check=False)
@@ -385,9 +439,7 @@ def stop_git_monitor(path: str) -> None:
 
 
 def reset_checkout(path: str, sha: str, quick: bool = False) -> None:
-    """Back to a pristine sha. quick: skip when HEAD is sha and status shows no change, for points where
-    nothing can have written ignored files (before and after the warm-up). The reset after a measured
-    run is always full, so files an agent leaves behind, ignored ones included, never reach the next run."""
+    """Back to a pristine sha. quick: skip when HEAD is sha and status is clean (only around the warm-up)."""
     if quick:
         head = git(["rev-parse", "HEAD"], cwd=path, check=False).stdout.strip()
         status = git(["status", "--porcelain", "-z"], cwd=path, check=False, timeout=3600)
@@ -423,7 +475,7 @@ def estimate_size(path: str) -> dict:
     return {"source_kb": total // 1000, "source_files": files, "est_loc": loc, "bucket": bucket}
 
 
-# --- jbcontext ---------------------------------------------------------------------------------
+# --- jbcontext
 
 class heartbeat:
     """Logs `msg` with the elapsed time every `every` seconds while a long step runs."""
@@ -481,8 +533,7 @@ def jbc_json(args: list[str], cwd: str, timeout: float = 900) -> tuple[list[dict
 
 
 def jbc_index(path: str, timeout: float) -> subprocess.CompletedProcess:
-    """`jbcontext index --force` with its JSON progress events logged as they come: on each 5 % step,
-    and at least once a minute while the percentage stands still."""
+    """`jbcontext index --force`, logging progress on each 5 % step and at least once a minute."""
     argv = [jbc_path(), "index", "--json-output", "--force"]
     p = subprocess.Popen(argv, cwd=path, env={**os.environ, **OVERLAY_OFF}, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
@@ -548,15 +599,14 @@ def matches_expected(path: str, expected: str) -> bool:
     return os.path.basename(path) == expected
 
 
-# --- Check: repository criteria, index, pin, search --------------------------------------------
+# --- Check: repository criteria, index, pin, search
 
 class Checker:
     def __init__(self, args):
         self.args = args
 
     def check_all(self, templates: list[dict], repo: str, revision: str | None) -> list[dict]:
-        """The repository checks once, then a search check per task. One record per task, each carrying
-        the repository checks too."""
+        """Repository checks once, then a search check per task; one record per task."""
         log(f"Repository {repo} @ {revision or 'default branch'}")
         base: dict = {"repo": repo, "checks": []}
         ready = False
@@ -739,11 +789,10 @@ def print_checks(records: list[dict]) -> None:
     print()
 
 
-# --- Agents ------------------------------------------------------------------------------------
+# --- Agents
 
 def blocked_jbcontext_dir(root: str) -> str:
-    """A PATH entry whose `jbcontext` fails like a missing command, for the arm without Air Context.
-    Shadowing beats dropping PATH entries: jbcontext often shares a directory with other tools."""
+    """A PATH dir whose `jbcontext` fails like a missing command, for the arm without Air Context."""
     d = os.path.join(root, "no-jbcontext")
     os.makedirs(d, exist_ok=True)
     for name in ("jbcontext", "jbcontext_binary"):
@@ -770,8 +819,7 @@ def agent_env(arm: str, block_dir: str, strip: tuple[str, ...], keep: set[str]) 
 
 
 def install_air_context(agent: str, setup_flags: list[str], dest: str) -> dict:
-    """Install Air Context for one agent into a throwaway HOME, the way `setup-agent` installs it for a
-    user, and keep the files to copy into each 'with' run. The user's own agent config stays untouched."""
+    """Install Air Context for one agent into a throwaway HOME; keep its files for each 'with' run."""
     binary = jbc_native()
     if not binary:
         raise Fail("~/.jbcontext/bin/jbcontext_binary not found; this script needs a standard Air Context install")
@@ -848,9 +896,7 @@ class ClaudeAgent:
         os.makedirs(cfg, exist_ok=True)
         settings = json.loads(json.dumps(self.auth))
         settings["skipDangerousModePermissionPrompt"] = True
-        # Claude Code loads CLAUDE.md and .claude/rules from every directory above the checkout, so a
-        # checkout under $HOME would pick up the user's own ~/.claude/CLAUDE.md as project memory in both
-        # arms. Only the repository's own files and the arm's config dir may count.
+        # Ignore CLAUDE.md files above the checkout, such as the user's own ~/.claude/CLAUDE.md.
         settings["claudeMdExcludes"] = [p for a in ancestors(cwd) for p in (
             f"{a}/CLAUDE.md", f"{a}/CLAUDE.local.md", f"{a}/AGENTS.md", f"{a}/.claude/**")]
         if arm == "with" and bundle:
@@ -879,8 +925,7 @@ class ClaudeAgent:
         return env
 
     def recording_wrapper(self, root: str) -> str:
-        """A `claude` that runs the real one and, for `--print --output-format json` calls, also appends
-        the JSON result to $POC_AIR_CONTEXT_SIDE_LOG."""
+        """A `claude` that also logs the JSON results of `--print --output-format json` calls."""
         d = os.path.join(root, "claude-recorder")
         os.makedirs(d, exist_ok=True)
         f = os.path.join(d, "claude")
@@ -915,9 +960,7 @@ exit $rc
         return {"offset": os.path.getsize(log_path) if os.path.exists(log_path) else 0}
 
     def side_cost(self, home: str, cwd: str, before: dict) -> float | None:
-        """Cost of the `claude --print` calls Air Context's hooks make during the measured session (the
-        prefetch hook writes its search queries that way). The session's own cost leaves them out; the
-        recording wrapper on the arm's PATH logs their JSON results, which carry Claude Code's cost."""
+        """Cost of the `claude --print` calls Air Context's hooks make (the prefetch query writer)."""
         try:
             with open(os.path.join(home, "side-calls.jsonl"), encoding="utf-8", errors="replace") as f:
                 f.seek(before.get("offset", 0))
@@ -986,7 +1029,7 @@ class CodexAgent:
                     instructions = f.read().rstrip() + "\n\n"
             except OSError:
                 pass
-        # The run id keeps a run's prompt from being served out of an earlier run's prompt cache.
+        # A unique run id, so no run reads another run's prompt cache.
         with open(os.path.join(cfg, "AGENTS.md"), "w", encoding="utf-8") as f:
             f.write(instructions + f"Benchmark run id: {nonce} (ignore it).\n")
         env = agent_env(arm, block_dir, self.STRIP, self.KEEP)
@@ -1020,18 +1063,17 @@ class CodexAgent:
 AGENTS = {"claude": ClaudeAgent, "codex": CodexAgent}
 
 
-# --- Running one headless session --------------------------------------------------------------
+# --- Running one headless session
 
 _current: dict = {}
 
 
 class LiveView:
-    """`run --live`: prints a session's steps as they happen: hooks, tool calls with their phase, the
-    point where exploration ends, the first time an expected file comes up, and the result."""
+    """A session's steps as they happen: printed with --live, always written to the log."""
     WIDTH = 110
 
-    def __init__(self, agent: str, expected: list[str], cwd: str = ""):
-        self.agent, self.edited, self.found = agent, False, not expected
+    def __init__(self, agent: str, expected: list[str], cwd: str = "", echo: bool = False):
+        self.agent, self.edited, self.found, self.echo = agent, False, not expected, echo
         self.prefix = cwd.rstrip("/") + "/" if cwd else None
         self.pats = [re.compile(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])") for n in answer_needles(expected)]
         self.hook_t: dict = {}
@@ -1041,8 +1083,14 @@ class LiveView:
         if self.prefix:
             text = text.replace(self.prefix, "")
         room = self.WIDTH - 22
-        print(f"      {t:7.1f}s  {tag:<8} {text if len(text) <= room else text[:room - 1] + '…'}",
-              file=sys.stderr, flush=True)
+        line = f"      {t:7.1f}s  {tag:<8} {text if len(text) <= room else text[:room - 1] + '…'}"
+        if self.echo:
+            print(line, file=sys.stderr, flush=True)
+        elif _LOG.get("f"):
+            try:
+                _LOG["f"].write(redact(line + "\n"))
+            except ValueError:
+                pass
 
     def call(self, t: float, phase: str, label: str, hay: str, sub: bool = False) -> None:
         if phase == "edit" and not sub and not self.edited:
@@ -1124,6 +1172,8 @@ def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: s
     """Run argv, stamping each stdout line (JSON event) with seconds since launch."""
     epoch0, t0 = time.time(), time.monotonic()
     timed_out = threading.Event()
+    cmdline = shlex.join(argv)
+    detail(f"$ {cmdline if len(cmdline) <= 600 else cmdline[:599] + '…'}  (in {cwd}; events -> {out_path})")
     with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
         out.write(json.dumps({"t": 0.0, "e": {"type": "_start", "epoch": epoch0}}) + "\n")
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
@@ -1152,12 +1202,23 @@ def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: s
                     on_event(t, ev)
             rc = p.wait()
         except BaseException:
-            kill_group(p)  # the agent runs in its own process group, so Ctrl-C does not reach it
+            kill_group(p)  # the agent has its own process group; Ctrl-C does not reach it
             raise
         finally:
             timer.cancel()
             _current.pop("proc", None)
-    return {"rc": rc, "wall_s": round(time.monotonic() - t0, 3), "timed_out": timed_out.is_set(), "epoch0": epoch0}
+    wall = round(time.monotonic() - t0, 3)
+    msg = f"session exit {rc} in {wall:.1f} s" + (f" (killed after the {timeout:.0f} s timeout)" if timed_out.is_set() else "")
+    if rc != 0 or timed_out.is_set():
+        try:
+            with open(err_path, encoding="utf-8", errors="replace") as f:
+                err_tail = f.read()[-4000:].strip()
+        except OSError:
+            err_tail = ""
+        if err_tail:
+            msg += f"; stderr:\n{indent(err_tail)}"
+    detail(msg)
+    return {"rc": rc, "wall_s": wall, "timed_out": timed_out.is_set(), "epoch0": epoch0}
 
 
 def kill_group(p: subprocess.Popen) -> None:
@@ -1189,7 +1250,7 @@ def load_stream(path: str) -> list[tuple[float, dict]]:
     return events
 
 
-# --- Classifying tool calls --------------------------------------------------------------------
+# --- Classifying tool calls
 
 EXPLORE_CMDS = {
     "cat", "head", "tail", "less", "more", "sed", "awk", "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "fd",
@@ -1206,7 +1267,7 @@ EDIT_CMDS = re.compile(r"(^|[\s;&|(])(sed\s+(-[a-zA-Z]*i|--in-place)|perl\s+-[a-
                        r"rm\s|mv\s|cp\s|mkdir\s|touch\s|truncate\s)")
 REDIRECT = re.compile(r"(\d*)>>?\s*(&?[^\s;|&<>]+)")
 JBCONTEXT_CMD = re.compile(r"(^|[\s/;&|('\"])jbcontext(_binary)?(\s|$)")
-# A script run inline (heredoc, -c, -e) that writes files: agents often edit with `python3 - <<EOF ... write_text`.
+# Inline scripts that write files: agents often edit with `python3 - <<EOF ... write_text`.
 INTERPRETER = re.compile(r"(^|[\s;&|(/])(python[0-9.]*|node|perl|ruby|php)\b")
 SCRIPT_WRITE = re.compile(r"\bopen\([^)]*,\s*(mode\s*=\s*)?['\"][wax]b?\+?['\"]|\.write_(text|bytes)\(|writeFile(Sync)?\(|"
                           r"\bFile\.write\(|\bos\.(replace|rename|remove|unlink)\(|\bshutil\.(move|copy\w*)\(|"
@@ -1282,8 +1343,7 @@ def classify_claude_tool(tool: str, inp: dict) -> tuple[str, bool, str]:
 def first_hit(calls: list[dict], expected: list[str]) -> dict | None:
     if not expected:
         return None
-    # Agents often cd deep into the tree first, so a command names the file by a short relative path:
-    # match the base name (with its parent dir for generic names like __init__.py) at a path boundary.
+    # Agents cd deep first: match the base name (with its parent for generic names) at a path boundary.
     pats = [re.compile(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])") for n in answer_needles(expected)]
     for c in sorted(calls, key=lambda c: c["t0"]):
         hay = c["hay"] if "hay" in c else c["label"]
@@ -1297,8 +1357,7 @@ GENERIC_NAMES = {"__init__.py", "__main__.py", "index.js", "index.ts", "index.ts
 
 
 def answer_needles(expected: list[str]) -> list[str]:
-    """What counts as naming an expected file in an answer: the base name, or for a generic one like
-    __init__.py, the base name with its parent directory."""
+    """Names to look for in an answer: the base name, with its parent dir for generic ones like __init__.py."""
     out = []
     for e in expected:
         parts = e.strip("./").split("/")
@@ -1308,8 +1367,7 @@ def answer_needles(expected: list[str]) -> list[str]:
 
 def summarize_calls(calls: list[dict], msgs: list[dict], answer: str, answer_t: float | None, wall: float,
                     expected: list[str]) -> dict:
-    """Exploration = launch until the first edit, or, when nothing is edited, until the last tool result
-    before the answer. Messages before that point are the exploration's tokens and cost."""
+    """Exploration ends at the first edit or, with no edit, at the last tool result before the answer."""
     edits = [c for c in calls if c["phase"] == "edit"]
     if edits:
         end, reason = min(c["t0"] for c in edits), "first edit"
@@ -1373,7 +1431,7 @@ def parse_claude(stream_path: str, ctx: dict) -> dict:
                 if event == "UserPromptSubmit" and sub == "hook_started":
                     hook_starts[ev.get("hook_id")] = t
                 elif event == "UserPromptSubmit" and sub == "hook_response":
-                    # Air Context's prefetch hook: searches before the agent's first step and injects results.
+                    # Air Context's prefetch hook.
                     _, found = prefetch_files(ev)
                     label = "Air Context prefetch hook: " + (
                         f"{len(found)} files injected: {', '.join(os.path.basename(f) for f in found)}"[:400]
@@ -1499,12 +1557,12 @@ def parse_codex(stream_path: str, run_dir: str, ctx: dict) -> dict:
             phase, jb, label = "explore", False, f"web search {it.get('query', '')}"
         else:
             phase, jb, label = "other", False, str(kind)
-        # Match expected files against what the agent asked for, never against command output.
+        # Match tool input, never command output.
         hay = label if kind != "mcp_tool_call" else json.dumps(it.get("arguments") or {}, ensure_ascii=False)
         calls.append({"t0": rec["t0"], "t1": rec["t1"], "phase": phase, "jb": jb, "sub": False, "label": label,
                       "hay": hay})
 
-    # Per-call tokens and the model come from the session's rollout files; the warm-up's is skipped.
+    # Per-call tokens and the model come from the rollout files; the warm-up's is skipped.
     warm_thread = ctx.get("warmup_thread")
     msgs, model, first_read = [], None, None
     for path in sorted(glob.glob(os.path.join(run_dir, "transcripts", "**", "rollout-*.jsonl"), recursive=True)):
@@ -1560,10 +1618,10 @@ def parse_codex(stream_path: str, run_dir: str, ctx: dict) -> dict:
     return out
 
 
-# --- run ---------------------------------------------------------------------------------------
+# --- run
 
 def preflight(agent, out_dir: str, block_dir: str) -> None:
-    """One tiny headless call from a fresh agent home: fails early when the agent cannot log in there."""
+    """One tiny call from a fresh agent home: fails early when the agent cannot log in there."""
     home = tempfile.mkdtemp(prefix="poc-air-context-preflight-")
     run_dir = os.path.join(out_dir, "preflight")
     os.makedirs(run_dir, exist_ok=True)
@@ -1602,8 +1660,7 @@ def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str
     live = getattr(args, "live", False)
 
     def step(msg: str) -> None:
-        if live:
-            log(f"    {msg}")
+        (log if live else detail)(f"    {msg}")
 
     def timed_reset(quick: bool) -> None:
         t0 = time.monotonic()
@@ -1617,12 +1674,11 @@ def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str
         timed_reset(quick=True)
         warm_thread = None
         if not args.no_warmup:
-            # Same config and run id as the measured session: it writes the agent's tools + system prompt
-            # into the prompt cache, so the measured session starts warm, like an ongoing session would.
+            # Same config and run id as the measured session: fills the prompt cache, like an ongoing session.
             step(f"warm-up session: {WARMUP_PROMPT!r} (fills the prompt cache; not measured)")
             info_w = run_session(agent.argv(WARMUP_PROMPT, arm, nonce, cwd), cwd, env,
                                  os.path.join(run_dir, "warmup.jsonl"), os.path.join(run_dir, "warmup.stderr.txt"),
-                                 timeout=300, on_event=LiveView(agent.name, [], cwd) if live else None)
+                                 timeout=300, on_event=LiveView(agent.name, [], cwd, echo=live))
             if agent.name == "codex":
                 warm_thread = next((e.get("thread_id") for _, e in load_stream(os.path.join(run_dir, "warmup.jsonl"))
                                     if e.get("type") == "thread.started"), None)
@@ -1634,14 +1690,13 @@ def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str
         step(f"measured session: {' '.join(t['prompt'].split())[:90]}")
         info = run_session(agent.argv(t["prompt"], arm, nonce, cwd), cwd, env, os.path.join(run_dir, "stream.jsonl"),
                            os.path.join(run_dir, "stderr.txt"), timeout=args.timeout,
-                           on_event=LiveView(agent.name, t["expected_files"], cwd) if live else None)
+                           on_event=LiveView(agent.name, t["expected_files"], cwd, echo=live))
         hook_cost = agent.side_cost(home, cwd, before)
         save_diff(cwd, os.path.join(run_dir, "diff.patch"))
-        if live:
-            changed = git(["diff", "--name-only", "HEAD"], cwd=cwd, check=False).stdout.split()
-            step(f"session done in {info['wall_s']:.1f} s"
-                 + (f"; prefetch query writer {fmt_usd(hook_cost)}" if hook_cost else "")
-                 + (f"; diff.patch: {', '.join(changed[:5])}" if changed else "; no files changed"))
+        changed = git(["diff", "--name-only", "HEAD"], cwd=cwd, check=False).stdout.split()
+        step(f"session done in {info['wall_s']:.1f} s"
+             + (f"; prefetch query writer {fmt_usd(hook_cost)}" if hook_cost else "")
+             + (f"; diff.patch: {', '.join(changed[:5])}" if changed else "; no files changed"))
         agent.keep_transcripts(home, os.path.join(run_dir, "transcripts"))
         ctx = {"prices": prices, "expected": t["expected_files"], "wall_s": info["wall_s"], "epoch0": info["epoch0"],
                "model": agent.model, "warmup_thread": warm_thread}
@@ -1668,7 +1723,7 @@ RUN_KEYS = ("template", "arm", "seed", "agent", "effort", "requested_model", "ex
 
 
 def finalize_metrics(m: dict, run_info: dict, hook_cost: float | None, base: dict) -> dict:
-    """Adds what the event stream cannot tell: exit status, the hook's side cost, the run's identity."""
+    """Adds the exit status, the hook's side cost and the run's identity."""
     if run_info.get("timed_out"):
         m["status"], m["error"] = "timeout", f"killed after {run_info.get('timeout_s') or 0:.0f} s"
     elif m["status"] == "ok" and run_info.get("rc"):
@@ -1688,7 +1743,7 @@ def finalize_metrics(m: dict, run_info: dict, hook_cost: float | None, base: dic
 
 
 def reparse_runs(out_dir: str, config: dict) -> int:
-    """Re-derive every run's metrics from its saved event stream, so parser fixes reach old results."""
+    """Re-derive metrics from the saved event streams, so parser fixes reach old results."""
     prices = dict(PRICES)
     prices.update({k.lower(): tuple(v) for k, v in (config.get("prices") or {}).items()})
     expected_by_id = {t["id"]: t.get("expected_files") or [] for t in config.get("templates") or [] if t.get("id")}
@@ -1719,6 +1774,9 @@ def reparse_runs(out_dir: str, config: dict) -> int:
 
 
 def cmd_check(args) -> int:
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+        start_log(os.path.join(args.out, "check.log"))
     templates = load_templates(args.templates)
     jbc_path()
     log(f"Air Context: {first_line([jbc_path(), '--version']) or 'unknown version'}")
@@ -1750,7 +1808,9 @@ def cmd_run(args) -> int:
     slug = repo_slug(resolve_source(args.repo))
     out_dir = os.path.realpath(args.out or os.path.join("poc-results", f"{stamp}-{slug}-{agent.name}-{model_tag}"))
     os.makedirs(out_dir, exist_ok=True)
+    start_log(os.path.join(out_dir, "run.log"))
     log(f"Results: {out_dir}")
+    log(f"Detailed log: {os.path.join(out_dir, 'run.log')}")
     block_dir = blocked_jbcontext_dir(os.path.join(out_dir, ".bin"))
 
     config = read_json(os.path.join(out_dir, "config.json")) or {}
@@ -1769,6 +1829,8 @@ def cmd_run(args) -> int:
         "started_at": config.get("started_at") or dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     })
     write_json(os.path.join(out_dir, "config.json"), config)
+    detail("config: " + json.dumps({k: v for k, v in config.items() if k != "templates"}, ensure_ascii=False))
+    detail(f"templates ({len(templates)}): " + ", ".join(t["id"] for t in templates))
 
     preflight(agent, out_dir, block_dir)
 
@@ -1806,6 +1868,7 @@ def cmd_run(args) -> int:
                     try:
                         m = run_one(agent, t, check, arm, seed, args, out_dir, bundle, block_dir, prices)
                     except Fail as e:
+                        detail("run failed:\n" + indent(traceback.format_exc()))
                         m = {"template": t["id"], "arm": arm, "seed": seed, "agent": agent.name, "status": "error",
                              "error": str(e)[:500], "model": agent.model, "effort": agent.effort}
                         write_json(os.path.join(out_dir, "runs", t["id"], f"{arm}-{seed}", "metrics.json"), m)
@@ -1838,8 +1901,7 @@ def cmd_run(args) -> int:
 
 
 def open_report(path: str) -> None:
-    """Opens the report in the desktop browser, when there is a desktop: never in CI, over SSH or in a
-    pipe, where a console browser would take over the terminal."""
+    """Opens the report in a desktop browser; never in CI, over SSH or in a pipe."""
     if not (sys.stdin.isatty() and sys.stderr.isatty()) or os.environ.get("SSH_CONNECTION") or os.environ.get("CI"):
         return
     try:
@@ -1879,7 +1941,7 @@ def cmd_report(args) -> int:
     return 0
 
 
-# --- Aggregation -------------------------------------------------------------------------------
+# --- Aggregation
 
 METRICS = ("explore_s", "explore_cost_usd", "explore_calls", "explore_tokens", "wall_s", "cost_usd", "file_found_s")
 
@@ -1944,7 +2006,7 @@ def print_summary(summary: dict) -> None:
     print(line("All templates (sum)", summary["totals"]) + "\n")
 
 
-# --- Report ------------------------------------------------------------------------------------
+# --- Report
 
 def build_report(out_dir: str, output: str | None = None) -> str:
     config = read_json(os.path.join(out_dir, "config.json")) or {}
@@ -2057,7 +2119,10 @@ tr.sum td { font-weight: 600; }
 th[rowspan] { vertical-align: bottom; }
 .scroll { overflow-x: auto; }
 .st-pass { color: var(--pass); } .st-warn { color: var(--warn); } .st-fail { color: var(--fail); }
-.ans { margin-top: 12px; }
+.q { margin-top: 20px; } .q:first-of-type { margin-top: 8px; }
+.qh { font-weight: 600; font-size: 13px; }
+.qp { color: var(--text-2); font-size: 13px; margin-top: 2px; max-width: 820px; }
+.ans { margin-top: 10px; }
 .ans .h { color: var(--text-2); font-size: 12px; margin-bottom: 4px; }
 pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; padding: 10px 12px; font-size: 12px;
   max-height: 320px; overflow: auto; margin: 0; }
@@ -2363,10 +2428,15 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
   app.append(det('Runs', el('div', { class: 'scroll' }, rt)));
 
   const ans = det('Answers');
-  for (const t of tpls) for (const r of (D.runs || []).filter(q => q.template === t.id)) {
-    ans.append(el('div', { class: 'ans' },
-      el('div', { class: 'h', text: `${t.id} · ${ARM[r.arm]} · run ${r.seed}` }),
+  for (const t of tpls) {
+    const q = el('div', { class: 'q' }, el('div', { class: 'qh', text: t.id }));
+    if (t.prompt) q.append(el('div', { class: 'qp', text: t.prompt }));
+    const rs = (D.runs || []).filter(r => r.template === t.id)
+      .sort((a, b) => a.arm === b.arm ? a.seed - b.seed : a.arm === 'without' ? -1 : 1);
+    for (const r of rs) q.append(el('div', { class: 'ans' },
+      el('div', { class: 'h', text: `${ARM[r.arm]} · run ${r.seed}` }),
       el('pre', { text: r.answer || '(no answer)' })));
+    ans.append(q);
   }
   app.append(ans);
 
@@ -2394,7 +2464,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
 """
 
 
-# --- CLI ---------------------------------------------------------------------------------------
+# --- CLI
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="poc-air-context.py", description=__doc__.split("\n\n")[0])
@@ -2412,7 +2482,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pc = sub.add_parser("check", help="repository criteria; indexes and pins each revision")
     repo_opts(pc)
-    pc.add_argument("--out", help="also write checks.json into this directory")
+    pc.add_argument("--out", help="also write checks.json and check.log into this directory")
 
     pr = sub.add_parser("run", help="check, then run both arms per template and write a report")
     repo_opts(pr)
@@ -2445,6 +2515,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"check": cmd_check, "run": cmd_run, "report": cmd_report}[args.cmd](args)
     except Fail as e:
+        detail("traceback:\n" + indent(traceback.format_exc()))
         log(f"ERROR: {e}")
         return 1
 
