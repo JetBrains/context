@@ -1,0 +1,48 @@
+{
+  "templates": [
+    {
+      "id": "shared-state-race",
+      "prompt": "We see rare failures that look like a race between threads or background tasks. Find where this project runs work concurrently (thread pools, coroutines, async tasks, scheduled jobs), then find one piece of shared mutable state that more than one of them reads and writes without a lock, an atomic or confinement to one thread, and fix it the way the project synchronizes elsewhere. Don't run the build or the tests."
+    },
+    {
+      "id": "permission-check",
+      "prompt": "A security review found operations that change data after checking only that the caller is signed in, not that they may change that particular item. Find how this project checks permissions, then find one operation that is missing a check or checks the wrong scope, and add the check the same way the existing ones do. Don't run the build or the tests."
+    },
+    {
+      "id": "error-noise",
+      "prompt": "Our error logs are full of noise: expected situations such as a cancelled operation, a client that disconnects, a shutdown in progress or invalid input are logged as internal errors, and the user gets a generic failure instead of a clear message. Find where this project turns exceptions into logged errors and user-facing failures, and make one such expected condition be reported as what it is. Don't run the build or the tests."
+    },
+    {
+      "id": "configurable-limit",
+      "prompt": "Make a hard-coded limit configurable. Pick a numeric limit on a main code path that is a literal today (a timeout, page size, retry count, or buffer or cache size) and turn it into a setting with the same default, declared, documented and read the way the project's existing settings are. Don't run the build or the tests."
+    },
+    {
+      "id": "version-command",
+      "prompt": "Add a way for users to see the product's version: a new command, endpoint or action, whichever fits how this project exposes its features, that returns the same version string the build already produces. Register it the same way the existing ones are registered. Don't run the build or the tests."
+    },
+    {
+      "id": "slow-startup",
+      "prompt": "Startup feels slow. Trace what this project does from its entry point until it is ready for its main job, find work on that path that isn't needed to become ready (network calls, scanning files, starting processes, loading data), and defer it or move it off the startup path without changing behaviour. Don't run the build or the tests."
+    },
+    {
+      "id": "large-listing",
+      "prompt": "With a lot of data, one listing, export or batch job gets slow or runs out of memory because it loads everything at once or makes one query per item. Find the operation in this project most exposed to this and make it page or batch its work, following how other code here pages through data. Don't run the build or the tests."
+    },
+    {
+      "id": "stale-view",
+      "prompt": "After a user changes something in one place, another view that shows the same data keeps the old value until it is reopened. Find how this project's UI loads data and learns about changes, pick a view that loads its data once and never refreshes, and make it update when the data changes. Don't run the build or the tests."
+    },
+    {
+      "id": "stale-cache",
+      "prompt": "Users sometimes keep seeing an old result after the underlying data or configuration changed, until they restart. List the caches in this project (in-memory maps, memoized results, on-disk or client-side caches) with the key each uses and what invalidates it, then fix one whose key or invalidation misses an input that can change. Don't run the build or the tests."
+    },
+    {
+      "id": "validate-early",
+      "prompt": "A user can enter a setting or argument that is accepted without complaint and only fails later, far from where it was entered, with a confusing error. Find where this project reads and checks user-supplied configuration or input, pick one value that isn't validated when it is entered, and validate it there with a clear message, the way existing checks report problems. Don't run the build or the tests."
+    },
+    {
+      "id": "stored-field",
+      "prompt": "Add a new optional field to the main record this project saves (in a database, files, saved settings or serialized messages). Data written by the current version won't have it, so make sure it still loads with a sensible default, following how the project handled earlier format changes (migrations, version numbers or defaults). Don't run the build or the tests."
+    }
+  ]
+}
