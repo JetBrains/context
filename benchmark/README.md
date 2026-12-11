@@ -22,7 +22,7 @@ python3 poc-air-context.py report <results-dir>   # rebuild and reopen the repor
 
 ## Templates
 
-The templates file holds only the tasks. The repository comes from the command line. [`poc-templates.json`](poc-templates.json) has 11 everyday change tasks that fit most product repositories; add or replace them with your own.
+The templates file holds only the tasks. The repository comes from the command line. [`poc-templates.json`](poc-templates.json) has 12 everyday tasks that fit most product repositories: 9 questions about how the code works and 3 changes; add or replace them with your own.
 
 ```json
 {

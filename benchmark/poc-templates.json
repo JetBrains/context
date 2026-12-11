@@ -1,48 +1,52 @@
 {
   "templates": [
     {
-      "id": "shared-state-race",
-      "prompt": "We see rare failures that look like a race between threads or background tasks. Find where this project runs work concurrently (thread pools, coroutines, async tasks, scheduled jobs), then find one piece of shared mutable state that more than one of them reads and writes without a lock, an atomic or confinement to one thread, and fix it the way the project synchronizes elsewhere. Don't run the build or the tests."
+      "id": "startup-flow",
+      "prompt": "I'm new to this codebase. Trace what happens when the product starts, from its entry point (a main function, server start-up, plugin initialization, or the main public API call for a library) to the moment it is ready to do its main job. List the steps in order, with the file and function for each. Don't change any code."
+    },
+    {
+      "id": "settings-defaults",
+      "prompt": "Where does this project define its configuration settings, where do their default values come from, and how can a user override them (configuration file, environment variable, command-line flag or UI)? Walk through one concrete setting end to end, with files and lines. Don't change any code."
+    },
+    {
+      "id": "feature-flag",
+      "prompt": "Some features in this product can be switched on and off: feature flags, registry keys or experimental options. How does that work? Pick one such flag and show where it is defined, what its default is, where the code checks it, and what it would take to turn it on by default. Don't change any code."
+    },
+    {
+      "id": "stored-data-upgrade",
+      "prompt": "Where does this project keep data that must survive a restart (a database, files, saved settings), and what happens to data written by an older version when the stored format changes? Name the files and functions. Don't change any code."
     },
     {
       "id": "permission-check",
-      "prompt": "A security review found operations that change data after checking only that the caller is signed in, not that they may change that particular item. Find how this project checks permissions, then find one operation that is missing a check or checks the wrong scope, and add the check the same way the existing ones do. Don't run the build or the tests."
+      "prompt": "How does this product decide whether the current user is allowed to do something? Follow one permission check from the incoming request or action to the decision, and show where a refusal is produced. Don't change any code."
     },
     {
-      "id": "error-noise",
-      "prompt": "Our error logs are full of noise: expected situations such as a cancelled operation, a client that disconnects, a shutdown in progress or invalid input are logged as internal errors, and the user gets a generic failure instead of a clear message. Find where this project turns exceptions into logged errors and user-facing failures, and make one such expected condition be reported as what it is. Don't run the build or the tests."
+      "id": "debug-logging",
+      "prompt": "A user reports a problem in one component and I need more detail. How is logging set up in this project: which logging library, where log levels are configured, and how do I turn on debug output for just one component? Point me to the files. Don't change any code."
     },
     {
-      "id": "configurable-limit",
-      "prompt": "Make a hard-coded limit configurable. Pick a numeric limit on a main code path that is a literal today (a timeout, page size, retry count, or buffer or cache size) and turn it into a setting with the same default, declared, documented and read the way the project's existing settings are. Don't run the build or the tests."
+      "id": "outgoing-timeouts",
+      "prompt": "How long does this project wait for slow external calls (network requests, databases, child processes) before it gives up, and does it retry? Find where these limits are set and whether a user can change them. Don't change any code."
+    },
+    {
+      "id": "reuse-retry",
+      "prompt": "Before I write a new helper that retries a failing operation with a delay between attempts, check whether this codebase already has one. If it does, show where it is and two places that use it. If not, show how the existing code retries today. Don't change any code."
+    },
+    {
+      "id": "network-calls-inventory",
+      "prompt": "We plan to replace the library this project uses for outgoing network requests. List the places that make outgoing requests, which client each one uses and how it is configured (timeouts, retries, authentication), so we can estimate the migration. Don't change any code."
     },
     {
       "id": "version-command",
       "prompt": "Add a way for users to see the product's version: a new command, endpoint or action, whichever fits how this project exposes its features, that returns the same version string the build already produces. Register it the same way the existing ones are registered. Don't run the build or the tests."
     },
     {
-      "id": "slow-startup",
-      "prompt": "Startup feels slow. Trace what this project does from its entry point until it is ready for its main job, find work on that path that isn't needed to become ready (network calls, scanning files, starting processes, loading data), and defer it or move it off the startup path without changing behaviour. Don't run the build or the tests."
+      "id": "failing-call-error",
+      "prompt": "When a call to an external service times out or returns an error, the caller should get a clear error that names the service and the cause, not a hang or a generic failure. Find one such call that doesn't do this and fix it, following how the project reports errors elsewhere. Don't run the build or the tests."
     },
     {
-      "id": "large-listing",
-      "prompt": "With a lot of data, one listing, export or batch job gets slow or runs out of memory because it loads everything at once or makes one query per item. Find the operation in this project most exposed to this and make it page or batch its work, following how other code here pages through data. Don't run the build or the tests."
-    },
-    {
-      "id": "stale-view",
-      "prompt": "After a user changes something in one place, another view that shows the same data keeps the old value until it is reopened. Find how this project's UI loads data and learns about changes, pick a view that loads its data once and never refreshes, and make it update when the data changes. Don't run the build or the tests."
-    },
-    {
-      "id": "stale-cache",
-      "prompt": "Users sometimes keep seeing an old result after the underlying data or configuration changed, until they restart. List the caches in this project (in-memory maps, memoized results, on-disk or client-side caches) with the key each uses and what invalidates it, then fix one whose key or invalidation misses an input that can change. Don't run the build or the tests."
-    },
-    {
-      "id": "validate-early",
-      "prompt": "A user can enter a setting or argument that is accepted without complaint and only fails later, far from where it was entered, with a confusing error. Find where this project reads and checks user-supplied configuration or input, pick one value that isn't validated when it is entered, and validate it there with a clear message, the way existing checks report problems. Don't run the build or the tests."
-    },
-    {
-      "id": "stored-field",
-      "prompt": "Add a new optional field to the main record this project saves (in a database, files, saved settings or serialized messages). Data written by the current version won't have it, so make sure it still loads with a sensible default, following how the project handled earlier format changes (migrations, version numbers or defaults). Don't run the build or the tests."
+      "id": "failure-case-test",
+      "prompt": "Find code that talks to an external service or reads an external file, and add a unit test for its failure case (an error response, a timeout or malformed data), following the conventions of the tests next to it. Don't run the build or the tests."
     }
   ]
 }
