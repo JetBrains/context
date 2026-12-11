@@ -2079,7 +2079,6 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
 .tile .k { color: var(--text-2); font-size: 12px; }
 .tile .v { font-size: 30px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 2px; }
 .note { color: var(--text-3); font-size: 12px; }
-.note.fail { color: var(--fail); }
 section { margin-top: 44px; }
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .seg { display: inline-flex; background: var(--surface); border-radius: 8px; padding: 2px; }
@@ -2202,7 +2201,6 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       el('div', { class: 'v', text: t ? pct(t.saved) : '–' })));
   }
   app.append(tiles);
-  if (S.runs_failed) app.append(el('div', { class: 'note fail', text: `${S.runs_failed} failed run${S.runs_failed === 1 ? '' : 's'} left out` }));
 
   // Sessions
   const sec = el('section');
