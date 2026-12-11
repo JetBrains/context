@@ -1,0 +1,14 @@
+{
+  "templates": [
+    {
+      "id": "order-total",
+      "prompt": "Customers see a wrong order total when a coupon and a gift card are combined. Where is the total computed? Name the file and method. Don't change any code.",
+      "expected_files": ["OrderTotalCalculator.java"]
+    },
+    {
+      "id": "slow-export",
+      "prompt": "The CSV export of orders times out for large shops. Find where the export is built and explain what makes it slow. Don't change any code.",
+      "expected_files": ["export/OrderCsvWriter.java"]
+    }
+  ]
+}

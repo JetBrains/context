@@ -1,3 +1,111 @@
+# Benchmarks
+
+- [`poc-air-context.py`](#poc-benchmark): a customer PoC. It runs task templates on the customer's repository, with and without Air Context, headless, and reports the exploration Air Context saves.
+- [`single-query-bench-claude.sh` / `.ps1`](#single-query-claude-code-benchmark): one query in the interactive Claude Code TUI, with and without Air Context.
+
+# PoC benchmark
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/JetBrains/context/main/benchmark/poc-air-context.py
+curl -fsSLO https://raw.githubusercontent.com/JetBrains/context/main/benchmark/poc-templates.json
+python3 poc-air-context.py check poc-templates.json --repo https://github.com/acme/shop.git   # criteria; indexes and pins
+python3 poc-air-context.py run poc-templates.json --repo https://github.com/acme/shop.git \
+  --agent claude --model claude-opus-5-5 --runs 3 --live
+python3 poc-air-context.py report <results-dir>   # rebuild and reopen the report
+```
+
+`run --live` prints each session as it happens: resets, warm-up, hooks and prefetched files, every tool call with its phase, where exploration ends, when an expected file first comes up, and the result. Without it, `run` prints one line per run. At the end the report opens in the browser (`--no-open` to skip; never in a pipe, CI or SSH session).
+
+**Requires:** python3 3.9 or later (standard library only), git, and `jbcontext` after `jbcontext login`. Also `claude` or `codex`, signed in. Runs on macOS and Linux.
+
+**Claude Code login:** each run uses a fresh config dir. API keys, `apiKeyHelper` and Linux credentials carry over into it. A macOS subscription login stays in the keychain and does not. In that case run `claude setup-token` once, then `export CLAUDE_CODE_OAUTH_TOKEN=<token>`. The preflight call reports this before anything else runs.
+
+## Templates
+
+The templates file holds only the tasks. The repository comes from the command line. [`poc-templates.json`](poc-templates.json) has 11 everyday change tasks that fit most product repositories; add or replace them with your own.
+
+```json
+{
+  "templates": [
+    {
+      "id": "order-total",
+      "prompt": "Customers see a wrong order total when a coupon and a gift card are combined. Where is the total computed? Name the file and method. Don't change any code.",
+      "expected_files": ["OrderTotalCalculator.java"]
+    }
+  ]
+}
+```
+
+| Field | |
+|---|---|
+| `id` | Letters, digits, `.`, `_`, `-`. Names the results folder. |
+| `prompt` | The task, written in the reporter's words. |
+| `expected_files` | Optional. File names or repo paths the answer lives in. `check` reports their search rank, and `--live` marks when one first comes up. |
+
+| Flag | |
+|---|---|
+| `--repo` | Required. Git URL or local clone. A local clone only lends its objects: the checkout gets none of its refs, stash or edits. |
+| `--revision` | Sha, branch or tag. Defaults to the head of the default branch, resolved once per invocation. |
+
+Tasks where the reporter's words differ from the code's are the ones where search pays off. A ticket that already names the file shows nothing.
+
+## Repository criteria (`check`)
+
+| Check | Passes when | Otherwise |
+|---|---|---|
+| remote | The clone has an `origin` remote. | Fail: the repository id comes from it, so nothing can be indexed. |
+| checkout | A dedicated clean checkout of the revision exists under `~/air-context-poc/checkouts`. It has no refs past HEAD, so `git log --all` cannot reach the fix. | |
+| size | Size class M or above (≥ 2M LOC) and ≤ about 1 GB of source. LOC = source bytes / 40; classes: XXS < 300K, XS < 1M, S < 2M, M < 10M, L < 24M, XL. | Warn: below M, Air Context's cost and latency savings can be invisible. Above the user-mode limit, indexing needs `jbcontext --ci index` with an org service account. |
+| index | The revision is indexed. If not, `jbcontext index --force` indexes exactly HEAD. | Fail, with the reason (too large, not logged in, …). |
+| pin | `repository-revision` is set for the checkout, and `git-remote-url` is unset (when set, the pin is ignored). | Fail. |
+| search | A search for the prompt serves the pinned revision. Also reports the expected file's rank in the top 20. | Fail on a wrong revision. Warn when the expected file is not in the top 20. |
+
+Every jbcontext call runs with `JBCONTEXT_DISABLE_LOCAL_OVERLAY=1`. The local overlay is keyed by repository, not by checkout, so without this, edits in another clone of the same repo leak into the results. Overlay-off indexing also leaves the watch daemon on that other clone.
+
+## What a run does
+
+For each run × template × arm (arm order alternates between runs):
+
+1. **Fresh agent home** (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). It holds the login and nothing else from the user: no CLAUDE.md, rules, hooks, plugins, MCP servers or auto-memory. `CLAUDE.md` files above the checkout are excluded too.
+2. **With:** Air Context as `jbcontext setup-agent --agent=<agent>` installs it (`--auto` unless `--setup` says otherwise), copied into that home. **Without:** `jbcontext` is shadowed on `PATH`, and for Claude it is also denied.
+3. **Unique run id** in the system prompt (Claude) or `AGENTS.md` (Codex), so no run reads another run's prompt cache.
+4. **Warm-up** `hi` with the same config and run id. The measured session then starts with the tools and system prompt already cached, as an ongoing session would. *Warm read* in the report confirms it. Use `--no-warmup` to measure cold starts.
+5. **Measured session:** headless, one prompt, web tools off, permissions bypassed. Each stdout event is time-stamped. The agent's changes are saved as `diff.patch`, then the checkout is fully reset (`reset --hard` + `clean -fdx`). Before and after the warm-up a fast status check skips the reset when nothing changed; on macOS and Windows git's file-system monitor makes that check take about 1 s on a monorepo.
+
+The repository's own agent setup (`.claude/settings.json`, skills, `AGENTS.md`) applies to both arms, as it would for the customer's developers.
+
+Re-running with the same `--out` keeps finished runs and retries failed ones.
+
+To fix a gold list after a run (an agent found another valid file), edit `expected_files` in the templates file and run `report <results-dir> --reparse --templates <file>`.
+
+## Metrics
+
+| | |
+|---|---|
+| Exploration time | Launch until the first edit. With no edit, until the last tool result before the answer. Includes hook time. |
+| Exploration cost | The session's cost times the share of priced model calls made before that point. With Air Context, it includes the prefetch hook's own query-writing call. |
+| Exploration calls | Read/search/navigate tool calls before that point, sub-agents included. |
+| Task time / cost | The measured session, from launch until the agent finishes; the warm-up is not included. Cost: Claude Code's own cost plus the hook's call (Claude), list prices × tokens (Codex). |
+| Warm read | Tokens the first model call read from cache. 0 means a cold start. |
+
+The report shows the change in task cost, exploration time and task time, then without vs. with phase bars (exploration, rest of session) for all tasks and per task, by cost or time. Details: the numbers, every run, the answers and the repository checks.
+
+## Results
+
+```
+poc-results/<time>-<agent>-<model>/
+  config.json  checks.json  results.jsonl  report.html
+  runs/<template>/<arm>-<run>/  stream.jsonl  warmup.jsonl  metrics.json  diff.patch  transcripts/
+```
+
+## Limits
+
+- Per-run cost varies a lot, so use `--runs 3` or more before quoting cost.
+- Air Context through MCP (`--setup "--mcp"`) is not wired, because runs use `--strict-mcp-config`.
+- Codex: there is no official cost, so it is priced from list prices (`--prices` overrides them). Each Codex session has its own cache key, so its warm-up may not warm anything; check *Warm read*.
+- `check` saves the revision pin for each checkout in `~/.jbcontext/config.json`, in project scope.
+- A repository over the user-mode index limit (50,000 clusters or 1 GB) can only be benchmarked at a revision that is already indexed (org or CI indexing). Pass that revision as `--revision`; `check` warns about the size and passes when the index exists.
+
 # Single-query Claude Code benchmark
 
 `single-query-bench-claude.sh` (macOS/Linux) and `single-query-bench-claude.ps1` (Windows)
