@@ -29,6 +29,7 @@ import traceback
 import uuid
 
 TOOL_VERSION = "1.0"
+IS_WIN = os.name == "nt"
 
 # --- Repository criteria
 # User-mode remote index limits; bigger repositories need `jbcontext --ci index`.
@@ -165,7 +166,7 @@ def run(cmd: list[str], cwd: str | None = None, env: dict | None = None, timeout
     where = f"  (in {cwd})" if cwd else ""
     try:
         p = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, errors="replace")
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     except FileNotFoundError:
         detail(f"$ {shlex.join(cmd)}{where} -> command not found")
         raise Fail(f"command not found: {cmd[0]}")
@@ -394,7 +395,7 @@ def prepare_checkout(workdir: str, src: dict, sha: str, depth: int) -> tuple[str
     if src["local"]:
         common = git(["rev-parse", "--git-common-dir"], cwd=src["local"]).stdout.strip()
         objects = os.path.realpath(os.path.join(src["local"], common, "objects"))
-        with open(os.path.join(path, ".git", "objects", "info", "alternates"), "w") as f:
+        with open(os.path.join(path, ".git", "objects", "info", "alternates"), "w", encoding="utf-8") as f:
             f.write(objects + "\n")
         how = f"objects shared from {src['local']}"
     else:
@@ -432,6 +433,10 @@ def speed_up_git(path: str) -> None:
     git(["config", "core.untrackedCache", "true"], cwd=path, check=False)
     if sys.platform in ("darwin", "win32"):
         git(["config", "core.fsmonitor", "true"], cwd=path, check=False)
+    if IS_WIN:
+        # Deep paths past 260 characters, and files byte for byte as committed.
+        git(["config", "core.longpaths", "true"], cwd=path, check=False)
+        git(["config", "core.autocrlf", "false"], cwd=path, check=False)
 
 
 def stop_git_monitor(path: str) -> None:
@@ -497,16 +502,25 @@ class heartbeat:
         self.stop.set()
 
 
+JBC_INSTALL = ("Invoke-WebRequest https://download.jetbrains.com/jetbrains-context/release/download-jbcontext.ps1 "
+               "-OutFile download-jbcontext.ps1; .\\download-jbcontext.ps1" if IS_WIN else
+               "curl -fsSL https://download.jetbrains.com/jetbrains-context/release/download-jbcontext.sh | bash")
+
+
 def jbc_path() -> str:
-    p = shutil.which("jbcontext")
+    # On Windows `jbcontext` is a .bat that relaunches through PowerShell: call the binary itself.
+    p = (IS_WIN and jbc_native()) or shutil.which("jbcontext")
     if not p:
-        raise Fail("jbcontext is not on PATH. Install Air Context: curl -fsSL "
-                   "https://download.jetbrains.com/jetbrains-context/release/download-jbcontext.sh | bash")
+        raise Fail(f"jbcontext is not on PATH. Install Air Context: {JBC_INSTALL}")
     return p
 
 
 def jbc_native() -> str | None:
     """The native binary behind the `jbcontext` wrapper script: unlike the wrapper, it honors HOME."""
+    if IS_WIN:
+        dirs = [os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~/AppData/Local"), "JBContext", "bin"),
+                os.path.expanduser("~/.jbcontext/bin")]
+        return next((f for f in (os.path.join(d, "jbcontext_binary.exe") for d in dirs) if os.path.isfile(f)), None)
     p = os.path.expanduser("~/.jbcontext/bin/jbcontext_binary")
     return p if os.access(p, os.X_OK) else None
 
@@ -536,7 +550,8 @@ def jbc_index(path: str, timeout: float) -> subprocess.CompletedProcess:
     """`jbcontext index --force`, logging progress on each 5 % step and at least once a minute."""
     argv = [jbc_path(), "index", "--json-output", "--force"]
     p = subprocess.Popen(argv, cwd=path, env={**os.environ, **OVERLAY_OFF}, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace", bufsize=1)
     timed_out = threading.Event()
 
     def kill():
@@ -797,10 +812,21 @@ def blocked_jbcontext_dir(root: str) -> str:
     os.makedirs(d, exist_ok=True)
     for name in ("jbcontext", "jbcontext_binary"):
         f = os.path.join(d, name)
-        with open(f, "w") as fh:
+        with open(f, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho \"$(basename \"$0\"): command not found\" >&2\nexit 127\n")
         os.chmod(f, 0o755)
+        if IS_WIN:  # the sh stub serves Git Bash; PowerShell and cmd look for a .cmd
+            with open(f + ".cmd", "w", encoding="ascii") as fh:
+                fh.write("@echo off\r\necho %~n0: command not found 1>&2\r\nexit /b 127\r\n")
     return d
+
+
+def is_jbc_bin_dir(d: str) -> bool:
+    """An Air Context install dir on PATH: ~/.jbcontext/bin, or %LOCALAPPDATA%\\JBContext\\bin on Windows."""
+    if IS_WIN:
+        d = d.strip('"').replace("\\", "/").rstrip("/").lower()
+        return d.endswith("/.jbcontext/bin") or d.endswith("/jbcontext/bin")
+    return d.rstrip("/").endswith(".jbcontext/bin")
 
 
 def agent_env(arm: str, block_dir: str, strip: tuple[str, ...], keep: set[str]) -> dict:
@@ -813,7 +839,7 @@ def agent_env(arm: str, block_dir: str, strip: tuple[str, ...], keep: set[str]) 
         env[k] = v
     env.update(OVERLAY_OFF)
     if arm == "without":
-        dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not d.rstrip("/").endswith(".jbcontext/bin")]
+        dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d and not is_jbc_bin_dir(d)]
         env["PATH"] = os.pathsep.join([block_dir, *dirs])
     return env
 
@@ -822,11 +848,14 @@ def install_air_context(agent: str, setup_flags: list[str], dest: str) -> dict:
     """Install Air Context for one agent into a throwaway HOME; keep its files for each 'with' run."""
     binary = jbc_native()
     if not binary:
-        raise Fail("~/.jbcontext/bin/jbcontext_binary not found; this script needs a standard Air Context install")
+        where = "%LOCALAPPDATA%\\JBContext\\bin\\jbcontext_binary.exe" if IS_WIN else "~/.jbcontext/bin/jbcontext_binary"
+        raise Fail(f"{where} not found; this script needs a standard Air Context install: {JBC_INSTALL}")
     home = os.path.join(dest, "home")
     os.makedirs(home, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME")}
     env["HOME"] = home
+    if IS_WIN:
+        env["USERPROFILE"] = home  # Node's home dir on Windows, should setup-agent call the agent's CLI
     if agent == "codex":
         env["CODEX_HOME"] = os.path.join(home, ".codex")
     cmd = [binary, "setup-agent", f"--agent={agent}", "--non-interactive", *setup_flags]
@@ -834,7 +863,7 @@ def install_air_context(agent: str, setup_flags: list[str], dest: str) -> dict:
     cfg = os.path.join(home, ".claude" if agent == "claude" else ".codex")
     if not os.path.isdir(cfg):
         raise Fail(f"`jbcontext setup-agent --agent={agent}` installed nothing into {cfg}: {tail(p, 400)}")
-    files = sorted(os.path.relpath(f, cfg) for f in glob.glob(os.path.join(cfg, "**", "*"), recursive=True)
+    files = sorted(os.path.relpath(f, cfg).replace(os.sep, "/") for f in glob.glob(os.path.join(cfg, "**", "*"), recursive=True)
                    if os.path.isfile(f))
     summary = [line.strip() for line in strip_ansi(p.stdout).splitlines()
                if line.strip() and "PATH" not in line and "zshrc" not in line and "bashrc" not in line]
@@ -852,6 +881,13 @@ def ancestors(path: str) -> list[str]:
         cur = parent
 
 
+def cmd_safe(bin_path: str, text: str) -> str:
+    """cmd.exe cuts a .cmd shim's arguments at a newline (npm installs on Windows): fold them to spaces."""
+    if IS_WIN and bin_path.lower().endswith((".cmd", ".bat")):
+        return " ".join(text.split())
+    return text
+
+
 def copy_tree_items(src: str, dst: str, names: list[str]) -> None:
     for name in names:
         s = os.path.join(src, name)
@@ -867,7 +903,8 @@ class ClaudeAgent:
     STRIP = ("CLAUDE_CODE_", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
     KEEP = {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
             "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-            "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"}
+            "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CLAUDE_CODE_GIT_BASH_PATH"}
     AUTH_KEYS = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod", "forceLoginOrgUUID")
     AUTH_ENV = re.compile(r"^(ANTHROPIC_|AWS_|CLAUDE_CODE_USE_|CLOUD_ML_|VERTEX_|GOOGLE_|HTTPS?_PROXY|NO_PROXY|"
                           r"NODE_EXTRA_CA_CERTS)")
@@ -875,7 +912,8 @@ class ClaudeAgent:
     def __init__(self, args):
         self.bin = shutil.which("claude")
         if not self.bin:
-            raise Fail("claude is not on PATH. Install Claude Code: curl -fsSL https://claude.ai/install.sh | bash")
+            raise Fail("claude is not on PATH. Install Claude Code: " + (
+                "irm https://claude.ai/install.ps1 | iex" if IS_WIN else "curl -fsSL https://claude.ai/install.sh | bash"))
         self.user_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
         settings = read_json(os.path.join(self.user_dir, "settings.json"), {}) or {}
         self.model = args.model or settings.get("model") or os.environ.get("ANTHROPIC_MODEL")
@@ -885,7 +923,8 @@ class ClaudeAgent:
         if env:
             self.auth["env"] = env
         legacy = read_json(os.path.join(os.path.dirname(self.user_dir), ".claude.json"), {}) or {}
-        self.primary_api_key = legacy.get("primaryApiKey") if self.user_dir.endswith("/.claude") else None
+        default_dir = self.user_dir.endswith("/.claude") or (IS_WIN and self.user_dir.endswith("\\.claude"))
+        self.primary_api_key = legacy.get("primaryApiKey") if default_dir else None
 
     def version(self) -> str | None:
         return first_line([self.bin, "--version"])
@@ -897,7 +936,10 @@ class ClaudeAgent:
         settings = json.loads(json.dumps(self.auth))
         settings["skipDangerousModePermissionPrompt"] = True
         # Ignore CLAUDE.md files above the checkout, such as the user's own ~/.claude/CLAUDE.md.
-        settings["claudeMdExcludes"] = [p for a in ancestors(cwd) for p in (
+        dirs = ancestors(cwd)
+        if IS_WIN:
+            dirs = list(dict.fromkeys(v for a in dirs for v in (a.rstrip("\\/"), a.replace("\\", "/").rstrip("/"))))
+        settings["claudeMdExcludes"] = [p for a in dirs for p in (
             f"{a}/CLAUDE.md", f"{a}/CLAUDE.local.md", f"{a}/AGENTS.md", f"{a}/.claude/**")]
         if arm == "with" and bundle:
             ac = read_json(os.path.join(bundle["dir"], "settings.json"), {}) or {}
@@ -920,16 +962,20 @@ class ClaudeAgent:
         env = agent_env(arm, block_dir, self.STRIP, self.KEEP)
         env.update(CLAUDE_CONFIG_DIR=cfg, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", DISABLE_AUTOUPDATER="1")
         if arm == "with":
-            env["PATH"] = os.pathsep.join([self.recording_wrapper(os.path.dirname(block_dir)), env.get("PATH", "")])
+            wrapper = self.recording_wrapper(os.path.dirname(block_dir))
+            if wrapper:
+                env["PATH"] = os.pathsep.join([wrapper, env.get("PATH", "")])
             env["POC_AIR_CONTEXT_SIDE_LOG"] = os.path.join(home, "side-calls.jsonl")
         return env
 
-    def recording_wrapper(self, root: str) -> str:
+    def recording_wrapper(self, root: str) -> str | None:
         """A `claude` that also logs the JSON results of `--print --output-format json` calls."""
         d = os.path.join(root, "claude-recorder")
         os.makedirs(d, exist_ok=True)
+        if IS_WIN:
+            return self.recording_wrapper_exe(d)
         f = os.path.join(d, "claude")
-        with open(f, "w") as fh:
+        with open(f, "w", encoding="utf-8") as fh:
             fh.write(f"""#!/bin/sh
 real={shlex.quote(self.bin)}
 case " $* " in *" --print "*"--output-format json"*) ;; *) exec "$real" "$@" ;; esac
@@ -945,6 +991,53 @@ exit $rc
         os.chmod(f, 0o755)
         return d
 
+    RECORDER = """import os, re, subprocess, sys
+REAL = {real!r}
+args = sys.argv[1:]
+log = os.environ.get("POC_AIR_CONTEXT_SIDE_LOG")
+if not log or not re.search(r" --print .*--output-format json", " " + " ".join(args) + " ", re.S):
+    sys.exit(subprocess.call([REAL] + args))
+p = subprocess.run([REAL] + args, stdout=subprocess.PIPE)
+sys.stdout.buffer.write(p.stdout)
+sys.stdout.flush()
+try:
+    with open(log, "ab") as f:
+        f.write(p.stdout.replace(b"\\r", b"").replace(b"\\n", b"") + b"\\n")
+except OSError:
+    pass
+sys.exit(p.returncode)
+"""
+
+    def recording_wrapper_exe(self, d: str) -> str | None:
+        """Windows: the hook finds `claude` by PATHEXT and runs it directly, so the recorder must be a real
+        claude.exe; pip's launcher maker builds one around a Python script. None: no recorder."""
+        exe = os.path.join(d, "claude.exe")
+        if self.bin.lower().endswith((".cmd", ".bat")):
+            return self.no_recorder(f"{os.path.basename(self.bin)} is a cmd shim")
+        why = "no claude.exe built"
+        try:
+            from pip._vendor.distlib.scripts import ScriptMaker
+            src = tempfile.mkdtemp(prefix="poc-air-context-recorder-")
+            try:
+                with open(os.path.join(src, "claude"), "w", encoding="utf-8") as fh:
+                    fh.write("#!python\n" + self.RECORDER.format(real=self.bin))
+                maker = ScriptMaker(src, d)
+                maker.executable, maker.clobber, maker.force, maker.variants = sys.executable, True, True, {""}
+                maker.make("claude")
+            finally:
+                shutil.rmtree(src, ignore_errors=True)
+        except Exception as e:  # no pip, or the exe of an earlier run is still locked
+            why = f"cannot build claude.exe ({e})"
+        return d if os.path.isfile(exe) else self.no_recorder(why)
+
+    noted = False
+
+    def no_recorder(self, why: str) -> None:
+        if not ClaudeAgent.noted:
+            ClaudeAgent.noted = True
+            log(f"  NOTE: {why}; the prefetch query writer's cost is not recorded")
+        return None
+
     def argv(self, prompt: str, arm: str, nonce: str, cwd: str) -> list[str]:
         denied = ["WebFetch", "WebSearch"] + (["Bash(jbcontext:*)"] if arm == "without" else [])
         a = [self.bin, "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
@@ -953,7 +1046,7 @@ exit $rc
             a += ["--model", self.model]
         if self.effort:
             a += ["--effort", self.effort]
-        return a + ["--append-system-prompt", nonce, prompt]
+        return a + ["--append-system-prompt", nonce, cmd_safe(self.bin, prompt)]
 
     def snapshot_side_sessions(self, home: str) -> dict:
         log_path = os.path.join(home, "side-calls.jsonl")
@@ -1043,7 +1136,7 @@ class CodexAgent:
             a += ["-m", self.model]
         if self.effort:
             a += ["-c", f"model_reasoning_effort={self.effort}"]
-        return a + [prompt]
+        return a + [cmd_safe(self.bin, prompt)]
 
     def snapshot_side_sessions(self, home: str) -> dict:
         return {}
@@ -1075,13 +1168,17 @@ class LiveView:
     def __init__(self, agent: str, expected: list[str], cwd: str = "", echo: bool = False):
         self.agent, self.edited, self.found, self.echo = agent, False, not expected, echo
         self.prefix = cwd.rstrip("/") + "/" if cwd else None
+        self.prefixes = [self.prefix] if self.prefix else []
+        if IS_WIN and cwd:
+            base = cwd.rstrip("\\/")
+            self.prefixes = [base + "\\", base.replace("\\", "/") + "/"]
         self.pats = [re.compile(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])") for n in answer_needles(expected)]
         self.hook_t: dict = {}
 
     def say(self, t: float, tag: str, text: str) -> None:
         text = " ".join(str(text).split())
-        if self.prefix:
-            text = text.replace(self.prefix, "")
+        for prefix in self.prefixes:
+            text = text.replace(prefix, "")
         room = self.WIDTH - 22
         line = f"      {t:7.1f}s  {tag:<8} {text if len(text) <= room else text[:room - 1] + '…'}"
         if self.echo:
@@ -1167,6 +1264,10 @@ class LiveView:
             self.say(t, "error", ev.get("message") or (ev.get("error") or {}).get("message") or ev)
 
 
+# Its own process group, so Ctrl-C reaches only this script, which then stops the agent and its children.
+NEW_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+
+
 def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: str, timeout: float,
                 on_event=None) -> dict:
     """Run argv, stamping each stdout line (JSON event) with seconds since launch."""
@@ -1177,7 +1278,7 @@ def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: s
     with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
         out.write(json.dumps({"t": 0.0, "e": {"type": "_start", "epoch": epoch0}}) + "\n")
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
-                             text=True, errors="replace", bufsize=1, start_new_session=True)
+                             text=True, encoding="utf-8", errors="replace", bufsize=1, **NEW_GROUP)
         _current["proc"] = p
 
         def kill():
@@ -1222,6 +1323,15 @@ def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: s
 
 
 def kill_group(p: subprocess.Popen) -> None:
+    if IS_WIN:
+        try:
+            p.send_signal(signal.CTRL_BREAK_EVENT)
+            p.wait(timeout=10)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        # The open Popen handle keeps the pid from being reused; /T also ends the agent's children.
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], stdin=subprocess.DEVNULL, capture_output=True)
+        return
     try:
         os.killpg(p.pid, signal.SIGTERM)
         p.wait(timeout=10)
@@ -1266,18 +1376,40 @@ RUN_CMDS = re.compile(r"(^|[\s/])(gradlew?|mvnw?|npm|npx|yarn|pnpm|bun|pytest|to
 EDIT_CMDS = re.compile(r"(^|[\s;&|(])(sed\s+(-[a-zA-Z]*i|--in-place)|perl\s+-[a-zA-Z]*i|apply_patch|patch\s|tee\s|"
                        r"rm\s|mv\s|cp\s|mkdir\s|touch\s|truncate\s)")
 REDIRECT = re.compile(r"(\d*)>>?\s*(&?[^\s;|&<>]+)")
-JBCONTEXT_CMD = re.compile(r"(^|[\s/;&|('\"])jbcontext(_binary)?(\s|$)")
+JBCONTEXT_CMD = re.compile(r"(^|[\s/\\;&|('\"])jbcontext(_binary)?(\.exe|\.bat|\.cmd)?(\s|$)")
 # Inline scripts that write files: agents often edit with `python3 - <<EOF ... write_text`.
 INTERPRETER = re.compile(r"(^|[\s;&|(/])(python[0-9.]*|node|perl|ruby|php)\b")
 SCRIPT_WRITE = re.compile(r"\bopen\([^)]*,\s*(mode\s*=\s*)?['\"][wax]b?\+?['\"]|\.write_(text|bytes)\(|writeFile(Sync)?\(|"
                           r"\bFile\.write\(|\bos\.(replace|rename|remove|unlink)\(|\bshutil\.(move|copy\w*)\(|"
                           r"\.unlink\(|\bunlink\s*\(")
+# PowerShell, as Codex runs commands on Windows. Cmdlets and aliases are case-insensitive.
+PS_EXPLORE = {
+    "get-content", "gc", "select-string", "sls", "get-childitem", "gci", "dir", "get-item", "gi", "get-location",
+    "gl", "set-location", "sl", "push-location", "pop-location", "test-path", "resolve-path", "split-path",
+    "join-path", "select-object", "select", "where-object", "where", "foreach-object", "foreach", "%", "?",
+    "sort-object", "group-object", "measure-object", "measure", "format-table", "ft", "format-list", "fl",
+    "out-string", "out-host", "out-null", "write-output", "write-host", "get-command", "gcm", "get-itemproperty",
+    "convertfrom-json", "findstr", "type", "more",
+}
+PS_EDIT = re.compile(r"(^|[\s;&|({])(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|"
+                     r"Rename-Item|Clear-Content|Expand-Archive|Compress-Archive)\b|"
+                     r"\[(System\.)?IO\.File\]::(Write|Append|Delete|Move|Copy|Replace|Create)", re.I)
+PS_WRAP = re.compile(r"""^\s*(?:"[^"]*?|\S*?)\b(?:powershell|pwsh)(?:\.exe)?"?\s+"""
+                     r"(?:-(?!c(?:ommand)?\s)\w+(?:\s+(?!-)[^\s\"']+)?\s+)*-c(?:ommand)?\s+(.*?)\s*$", re.I | re.S)
+CMD_WRAP = re.compile(r"""^\s*(?:"[^"]*?|\S*?)\bcmd(?:\.exe)?"?\s+/[cCsS](?:\s+/[cCsS])*\s+(.*?)\s*$""", re.S)
 
 
 def unwrap_shell(cmd: str) -> str:
     m = re.match(r"^\s*\S*?(?:ba|z|da)?sh\s+-l?c\s+(['\"])(.*)\1\s*$", cmd, re.S)
     if not m:
-        return cmd
+        m = PS_WRAP.match(cmd) or CMD_WRAP.match(cmd)
+        if not m:
+            return cmd
+        inner = m.group(1)
+        if len(inner) > 1 and inner[0] == inner[-1] and inner[0] in "'\"":
+            q, inner = inner[0], inner[1:-1]
+            inner = inner.replace("''", "'") if q == "'" else inner.replace('\\"', '"').replace('""', '"')
+        return inner
     inner = m.group(2)
     return inner.replace("'\\''", "'") if m.group(1) == "'" else inner.replace('\\"', '"')
 
@@ -1292,10 +1424,11 @@ def classify_shell(cmd: str) -> str:
         return "edit"
     for fd, target in REDIRECT.findall(bare):
         if fd == "2" or target.startswith("&") or target in ("/dev/null", "/dev/stderr", "/dev/stdout") \
-                or target.startswith("/tmp/") or target.startswith("/private/tmp/"):
+                or target.startswith("/tmp/") or target.startswith("/private/tmp/") \
+                or target.lower() in ("$null", "nul") or target.lower().startswith(("$env:temp", "$env:tmp")):
             continue
         return "edit"
-    if EDIT_CMDS.search(bare) or GIT_WRITE.search(bare):
+    if EDIT_CMDS.search(bare) or GIT_WRITE.search(bare) or PS_EDIT.search(bare):
         return "edit"
     if RUN_CMDS.search(bare):
         return "run"
@@ -1304,9 +1437,14 @@ def classify_shell(cmd: str) -> str:
         toks = [w for w in seg.strip().split() if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
         while toks and toks[0] in ("sudo", "time", "nice", "command", "env", "then", "do", "else", "{", "}"):
             toks = toks[1:]
+        if len(toks) > 2 and toks[0].startswith("$") and toks[1] == "=":  # PowerShell: $x = Get-Content …
+            toks = toks[2:]
         if toks:
-            words.append(re.sub(r"\.(cmd|bat|exe)$", "", os.path.basename(toks[0]), flags=re.I))
-    if words and all(w in EXPLORE_CMDS or w in ("for", "while", "if", "done", "fi") for w in words):
+            name = toks[0]
+            name = re.split(r"[\\/]", name)[-1] if re.match(r"[A-Za-z]:[\\/]", name) else os.path.basename(name)
+            words.append(re.sub(r"\.(cmd|bat|exe)$", "", name, flags=re.I))
+    if words and all(w in EXPLORE_CMDS or w.lower() in PS_EXPLORE or w in ("for", "while", "if", "done", "fi")
+                     for w in words):
         return "explore"
     return "other"
 
@@ -1322,7 +1460,7 @@ def classify_claude_tool(tool: str, inp: dict) -> tuple[str, bool, str]:
         return "explore", False, f"Grep {inp.get('pattern', '')} {path}".strip()
     if tool in ("Glob", "LS"):
         return "explore", False, f"{tool} {inp.get('pattern', '')} {path}".strip()
-    if tool == "Bash":
+    if tool in ("Bash", "PowerShell"):
         cmd = str(inp.get("command") or "")
         return classify_shell(cmd), bool(JBCONTEXT_CMD.search(cmd)), cmd
     if tool in ("Task", "Agent"):
@@ -2514,6 +2652,12 @@ def main(argv: list[str] | None = None) -> int:
                                         "(to correct a gold list after the run)")
     pp.add_argument("--no-open", action="store_true", help="don't open the report in the browser")
 
+    if IS_WIN:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError):
+                pass
     args = ap.parse_args(argv)
     if getattr(args, "runs", 1) < 1:
         ap.error("--runs must be at least 1")
