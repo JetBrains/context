@@ -2074,6 +2074,8 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
 .sub { color: var(--text-2); margin-top: 2px; }
 .meta { color: var(--text-3); font-size: 13px; margin-top: 2px; }
 .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 28px 0 8px; }
+.tiles-h { margin-top: 28px; color: var(--text-2); font-size: 13px; }
+.tiles-h + .tiles { margin-top: 8px; }
 @media (max-width: 720px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
 .tile { background: var(--surface); border-radius: 12px; padding: 14px 16px; }
 .tile .k { color: var(--text-2); font-size: 12px; }
@@ -2194,8 +2196,9 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
     (C.started_at || D.generated_at || '').slice(0, 10)].filter(Boolean).join(' · ') }));
 
   // Tiles: change with Air Context, summed over tasks
+  app.append(el('div', { class: 'tiles-h', text: 'With Air Context:' }));
   const tiles = el('div', { class: 'tiles' });
-  for (const [label, key] of [['Task cost', 'cost_usd'], ['Exploration time', 'explore_s'], ['Task time', 'wall_s']]) {
+  for (const [label, key] of [['Task cost', 'cost_usd'], ['Task time', 'wall_s'], ['Exploration cost', 'explore_cost_usd'], ['Exploration time', 'explore_s']]) {
     const t = T[key];
     tiles.append(el('div', { class: 'tile' }, el('div', { class: 'k', text: label }),
       el('div', { class: 'v', text: t ? pct(t.saved) : '–' })));
@@ -2231,11 +2234,11 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
   function geom(W, xmax, bh) {
     const narrow = W < 600;
     const labelW = narrow ? 0 : Math.min(210, Math.round(W * 0.23));
-    const colE = narrow ? 56 : 76, colT = narrow ? 0 : 64, colD = 56;
-    const x0 = labelW, plotW = Math.max(60, W - labelW - colE - colT - colD - 10);
+    const colE = narrow ? 56 : 76, colT = narrow ? 0 : 64, colD = narrow ? 54 : 92;
+    const x0 = labelW, plotW = Math.max(60, W - labelW - colE - colT - 2 * colD - 10);
     return { W, narrow, labelW, colE, colT, colD, x0, plotW, xmax: xmax || 1, bh,
       x: v => x0 + Math.max(0, Math.min(v, xmax || 1)) / (xmax || 1) * plotW,
-      eX: x0 + plotW + 10 + colE, tX: x0 + plotW + 10 + colE + colT, dX: W };
+      eX: x0 + plotW + 10 + colE, tX: x0 + plotW + 10 + colE + colT, deX: W - colD, dX: W };
   }
 
   function grid(svg, g, y1, y2) {
@@ -2254,9 +2257,10 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
 
   function header(g) {
     const svg = sv('svg', { viewBox: `0 0 ${g.W} 16`, 'aria-hidden': 'true' });
-    svg.append(txt(g.eX, 11, 'Exploration', { 'text-anchor': 'end', class: 'head' }));
+    svg.append(txt(g.eX, 11, g.narrow ? 'Expl.' : 'Exploration', { 'text-anchor': 'end', class: 'head' }));
     if (g.colT) svg.append(txt(g.tX, 11, 'Task', { 'text-anchor': 'end', class: 'head' }));
-    svg.append(txt(g.dX, 11, 'Change', { 'text-anchor': 'end', class: 'head' }));
+    svg.append(txt(g.deX, 11, g.narrow ? 'Expl. Δ' : 'Exploration Δ', { 'text-anchor': 'end', class: 'head' }));
+    svg.append(txt(g.dX, 11, 'Task Δ', { 'text-anchor': 'end', class: 'head' }));
     return svg;
   }
 
@@ -2312,7 +2316,10 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       phaseBar(svg, g, y, b.arm, b.explore, b.total, b.tips);
       values(svg, g, y + g.bh - 3, m, b.explore, b.total);
     });
-    if (opts.delta != null) svg.append(txt(g.dX, midY, pct(opts.delta), { 'text-anchor': 'end', class: 'strong' }));
+    if (opts.deltas) {
+      if (opts.deltas[0] != null) svg.append(txt(g.deX, midY, pct(opts.deltas[0]), { 'text-anchor': 'end', class: 'strong' }));
+      if (opts.deltas[1] != null) svg.append(txt(g.dX, midY, pct(opts.deltas[1]), { 'text-anchor': 'end', class: 'strong' }));
+    }
     return svg;
   }
 
@@ -2337,7 +2344,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       const g = geom(W, Math.max(tt.with, tt.without), 20);
       const bars = ['without', 'with'].map(arm => ({ arm, name: ARM[arm], explore: te ? te[arm] : null, total: tt[arm],
         tips: tipsFor(m, ARM[arm] + ' · all tasks', te ? te[arm] : null, tt[arm]) }));
-      totalBox.append(header(g), block(g, bars, { delta: te ? te.saved : null, aria: 'All tasks' }), axis(g));
+      totalBox.append(header(g), block(g, bars, { deltas: [te ? te.saved : null, tt.saved], aria: 'All tasks' }), axis(g));
     }
 
     // Per task, click for runs
@@ -2352,7 +2359,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       const task = el('div', { class: 'task' + (openTasks.has(r.id) ? ' open' : '') });
       const row = el('div', { class: 'row', role: 'button', tabindex: '0', 'aria-expanded': String(openTasks.has(r.id)) });
       row.append(block(g, bars, { label: r.id, chevron: true, gap: 4,
-        delta: change(r.with[m.explore], r.without[m.explore]), aria: r.id }));
+        deltas: [change(r.with[m.explore], r.without[m.explore]), change(r.with[m.total], r.without[m.total])], aria: r.id }));
       const panel = el('div', { class: 'panel' });
       const toggle = () => {
         const open = !task.classList.contains('open');
@@ -2390,7 +2397,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
 
   // Details on demand
   const det = (title, ...kids) => el('details', {}, el('summary', { text: title }), ...kids);
-  const GROUPS = [['Task cost', 'cost_usd', usd], ['Exploration time', 'explore_s', dur], ['Task time', 'wall_s', dur]];
+  const GROUPS = [['Task cost', 'cost_usd', usd], ['Task time', 'wall_s', dur], ['Exploration cost', 'explore_cost_usd', usd], ['Exploration time', 'explore_s', dur]];
   const cells = (w, wo, fmt) => {
     const c = change(w, wo);
     return [el('td', { class: 'n g', text: fmt(wo) }), el('td', { class: 'n', text: fmt(w) }),

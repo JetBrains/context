@@ -88,7 +88,7 @@ To fix a gold list after a run (an agent found another valid file), edit `expect
 | Task time / cost | The measured session, from launch until the agent finishes; the warm-up is not included. Cost: Claude Code's own cost plus the hook's call (Claude), list prices × tokens (Codex). |
 | Warm read | Tokens the first model call read from cache. 0 means a cold start. |
 
-The report shows the change in task cost, exploration time and task time, then without vs. with phase bars (exploration, rest of session) for all tasks and per task, by cost or time. Details: the numbers, every run, each task's question with its answers, and the repository checks.
+The report shows the change with Air Context in task cost, task time, exploration cost and exploration time, then without vs. with phase bars (exploration, rest of session) for all tasks and per task, by cost or time, with the exploration and task change for each. Details: the numbers, every run, each task's question with its answers, and the repository checks.
 
 ## Results
 
