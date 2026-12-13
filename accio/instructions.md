@@ -54,3 +54,21 @@ located yet. Never spawn it once a search hit already names the code to change.
 | Need | Command |
 |---|---|
 {{ACCIO_TOOLS}}
+
+## Looking up names
+
+Once you hold a name - from the task, a search hit, or code you have read - look it up with `jbcontext symbol` /
+`jbcontext references` instead of grepping for it.
+
+- What a member looks like: `jbcontext symbol Class.member --source-lines`. Name the member, not just the class:
+  a bare class name returns only the top of the class. Do not limit it to a directory.
+- Who uses or calls it: `jbcontext references Class.member`.
+
+Collect the names you need first, then look them all up in one call: `jbcontext symbol A.run B.load --source-lines`.
+Do not run one lookup after another.
+
+The answer shows the code: do not open the same lines again with `sed` or `cat`; read a file only for lines the answer
+did not show. If the answer reports `complete`, act on it: do not grep or search again to confirm it.
+
+grep is for text, not names: string literals, log and error messages, comments, config and other non-code files,
+and command output.
