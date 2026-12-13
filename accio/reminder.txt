@@ -1,0 +1,1 @@
+Reuse known locations; query for missing context, a new question, or relevant code changes. Meaning: {{JBCONTEXT}} search. Exact/structural tools: {{ACCIO_TOOL_NAMES}}. Read known files directly.
