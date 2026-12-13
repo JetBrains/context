@@ -54,3 +54,25 @@ located yet. Never spawn it once a search hit already names the code to change.
 | Need | Command |
 |---|---|
 {{ACCIO_TOOLS}}
+
+## Looking up names
+
+Use `jbcontext search` for anything you can only describe in words. Once you hold a name - from the task, a
+search hit, or code you have read - look it up with `jbcontext symbol` / `jbcontext references` instead of grepping
+for it:
+
+- Where `X` is declared, or what `Class.member` looks like: `jbcontext symbol X Class.member --source-lines`.
+  Do not limit it to a directory; the declaration is often elsewhere. Use it instead of grepping for the
+  declaration and then opening the file with `sed` or `cat`.
+- Who uses or calls `X`, before you change its signature or behaviour: `jbcontext references X`. For a common
+  name, qualify it with its class: `jbcontext references Class.member`.
+
+Put every name you need into one call: `jbcontext symbol A B C.method --source-lines`. One call with three names
+is one step; three calls are three.
+
+Read the answer whole, not through `head`, `tail` or another grep. If it reports `exact` or `structural` and
+`complete`, trust it and do not grep to confirm it. If it reports `partial`, `heuristic` or `unavailable`, use
+grep for that name.
+
+grep is for text, not names: string literals, log and error messages, comments, config and other non-code files,
+and command output.
