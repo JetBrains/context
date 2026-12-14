@@ -109,15 +109,15 @@ The results folder holds the customer's code verbatim: `stream.jsonl` and the tr
 
 ## Cleanup
 
-`cleanup` puts the machine back as it was before `check` and `run`. It covers the default home, every home and workdir recorded in `places.json`, and those passed with `--home` and `--workdir`. It lists what it will remove, asks for confirmation (`--yes` skips it, `--dry-run` only lists), and refuses while a `check` or `run` is in progress in any of these homes.
+`cleanup` puts the machine back as it was before `check` and `run`. It covers the default home, every home and workdir recorded in `places.json`, and those passed with `--home` and `--workdir`. It lists what it will remove, asks for confirmation (`--yes` skips it, `--dry-run` only lists), and refuses while a `check` or `run` is in progress in any of these homes; a `check` or `run` started while `cleanup` works refuses in turn. A home or workdir that is out of reach (on an unmounted or locked volume) keeps its entry in `places.json` and its revision pins, so a later `cleanup` still finds it.
 
 | Removed | |
 |---|---|
 | Checkouts | Each checkout this script created, after stopping git's file-system monitor in it. `--repo` and `--revision` narrow the selection. |
 | Revision pins | Their `projects` entries in the Air Context config (`~/.jbcontext/config.json`, `%LOCALAPPDATA%\JBContext\config.json` on Windows, or under `JBCONTEXT_HOME`), and entries whose checkout folder is already gone. Everything else in the file stays as it is. |
 | Claude Code cache | The per-directory folders Claude Code keeps for the checkouts and the preflight directory (`~/Library/Caches/claude-cli-nodejs` on macOS, `~/.cache/claude-cli-nodejs` on Linux). |
-| Temporary files | `poc-air-context-*` in the temp directory: agent homes (with copies of the agent's login) left by a run that was killed. |
-| Helper folders | `.bin` and `.air-context` in results directories under `./poc-results` and those passed with `--results`. |
+| Temporary files | Your own `poc-air-context-*` items in the temp directory: agent homes (with copies of the agent's login) left by a run that was killed. |
+| Helper folders | `.bin` and `.air-context` in results directories under `./poc-results` and those passed with `--results`; a directory without the `config.json` of a results directory is left alone. |
 | Directories | The homes, workdirs and `places.json`, once nothing else is left in them, and only the folders this script created. Files a file manager adds (`.DS_Store`, `Thumbs.db`, `desktop.ini`) don't keep a folder from counting as empty. |
 
 What stays:

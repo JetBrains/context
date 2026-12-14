@@ -213,10 +213,23 @@ def read_json(path: str, default=None):
 
 
 def write_json(path: str, obj) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    """Atomic: a unique temp file, then a replace (retried while a reader holds the file open on Windows)."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if not IS_WIN or attempt == 19:
+                    raise
+                time.sleep(0.1)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def first_line(cmd: list[str]) -> str | None:
@@ -439,11 +452,30 @@ def remember_places(args) -> None:
         return
     make_owned_dirs(default_home())
     path = os.path.join(default_home(), PLACES_FILE)
-    places = read_json(path, {}) or {}
-    for key, value in new:
-        if value not in places.setdefault(key, []):
-            places[key].append(value)
-    write_json(path, places)
+    with places_lock():
+        places = read_json(path, {}) or {}
+        for key, value in new:
+            if value not in places.setdefault(key, []):
+                places[key].append(value)
+        write_json(path, places)
+
+
+class places_lock:
+    """Serializes read-modify-write of places.json across processes."""
+
+    def __enter__(self):
+        path = os.path.join(default_home(), PLACES_FILE + ".lock")
+        self.fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + 30
+        while not _try_lock(self.fd):
+            if time.monotonic() > deadline:
+                os.close(self.fd)
+                raise Fail(f"{path} stayed locked for 30 s; is another poc-air-context process stuck?")
+            time.sleep(0.1)
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)  # releases the lock; the file stays until cleanup tidies the default home
 
 
 def checkout_marker(path: str) -> str:
@@ -823,6 +855,8 @@ class Checker:
             if p.returncode != 0:
                 add("index", "fail", f"`jbcontext index` exited {p.returncode}: {tail(p, 400)}")
                 return None
+            # Recorded before the wait below, so a wait that fails or is interrupted still credits the build.
+            self.record_snapshot(path, repo_id, sha, status, built=True)
             deadline = time.monotonic() + 1800
             snap = find_snapshot(index_status(path), sha)
             if not snap:
@@ -835,17 +869,21 @@ class Checker:
                 add("index", "fail", f"`jbcontext index` finished, but {sha[:12]} is not among the indexed snapshots")
                 return None
             how = f"indexed now in {fmt_dur(time.monotonic() - t0)}"
-        built = how.startswith("indexed now")
-        prev = (read_checkout_marker(path) or {}).get("snapshot") or {}
-        if not prev.get("built_by_poc"):
-            # For cleanup's report: whether this script created the snapshot, which outlives the checkout.
-            update_checkout_marker(path, snapshot={
-                "repository_id": repo_id, "revision": sha, "storage": status.get("storageSource"),
-                "built_by_poc": built, "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
+        self.record_snapshot(path, repo_id, sha, status, built=how.startswith("indexed now"))
         clusters, size_kb = snap.get("clusters") or 0, snap.get("totalSizeKB") or 0
         add("index", "pass", f"{repo_id} @ {sha[:12]} {how}: {fmt_int(clusters)} clusters, {size_kb / 1000:,.0f} MB")
         return {"repository_id": repo_id, "clusters": clusters, "size_kb": size_kb,
                 "storage": status.get("storageSource"), "how": how}
+
+    @staticmethod
+    def record_snapshot(path: str, repo_id: str, sha: str, status: dict, built: bool) -> None:
+        """For cleanup's report: whether this checkout's check built the snapshot, which outlives the checkout.
+        A recorded build is never overwritten by a later check that finds the snapshot already there."""
+        prev = (read_checkout_marker(path) or {}).get("snapshot") or {}
+        if not prev.get("built_by_poc"):
+            update_checkout_marker(path, snapshot={
+                "repository_id": repo_id, "revision": sha, "storage": status.get("storageSource"),
+                "built_by_poc": built, "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
 
     def ensure_pin(self, path: str, sha: str, add) -> bool:
         remote = jbc(["config", "get", "git-remote-url", "--show-origin"], path, check=False).stdout.strip()
@@ -2033,18 +2071,33 @@ def _try_lock(fd: int) -> bool:
         return False
 
 
-def hold_active_lock(home: str) -> None:
+def hold_active_lock(home: str, name: str | None = None) -> None:
+    """Locks <home>/.active/<name> until the process exits. A lock file cleanup removed as stale in the instant
+    between its creation and its locking is detected, and the lock taken again."""
     d = os.path.join(home, ".active")
     make_owned_dirs(d)
-    path = os.path.join(d, f"{os.getpid()}.lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
-    if not _try_lock(fd):
+    path = os.path.join(d, name or f"{os.getpid()}.lock")
+    for _ in range(50):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except FileNotFoundError:  # a cleanup just removed the empty .active folder
+            make_owned_dirs(d)
+            continue
+        if _try_lock(fd):
+            try:
+                same = os.path.samestat(os.fstat(fd), os.stat(path))
+            except OSError:
+                same = False
+            if same:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, redact(f"pid {os.getpid()}: {shlex.join(sys.argv)}\n").encode("utf-8"))
+                _ACTIVE.update(fd=fd, path=path)
+                atexit.register(release_active_lock)
+                return
         os.close(fd)
-        return
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, redact(f"pid {os.getpid()}: {shlex.join(sys.argv)}\n").encode("utf-8"))
-    _ACTIVE.update(fd=fd, path=path)
-    atexit.register(release_active_lock)
+        time.sleep(0.1)
+    raise Fail(f"cannot lock {path}")
 
 
 def release_active_lock() -> None:
@@ -2058,10 +2111,14 @@ def release_active_lock() -> None:
         pass
 
 
-def active_runs(homes: list[str]) -> list[str]:
-    """The checks and runs in progress; lock files left by ones that died are removed."""
+def active_runs(homes: list[str], pattern: str = "*.lock") -> list[str]:
+    """What holds a lock in these homes' .active folders, this process excepted; lock files left by processes
+    that died are removed."""
     out = []
-    for path in sorted(p for h in homes for p in glob.glob(os.path.join(h, ".active", "*.lock"))):
+    own = path_key(_ACTIVE["path"]) if _ACTIVE.get("path") else None
+    for path in sorted(p for h in homes for p in glob.glob(os.path.join(h, ".active", pattern))):
+        if path_key(path) == own:
+            continue
         try:
             fd = os.open(path, os.O_RDWR)
         except OSError:
@@ -2071,14 +2128,33 @@ def active_runs(homes: list[str]) -> list[str]:
             if busy:
                 os.lseek(fd, 0, os.SEEK_SET)
                 out.append(os.read(fd, 2000).decode("utf-8", "replace").strip() or os.path.basename(path))
+            elif not IS_WIN:
+                remove_quietly(path)  # while still locked, so no process can have locked it meanwhile
         finally:
             os.close(fd)
-        if not busy:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        if not busy and IS_WIN:
+            remove_quietly(path)  # Windows refuses while any process has it open, a newly started one included
     return out
+
+
+def remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+CLEANUP_LOCK = "cleanup.lock"
+
+
+def start_check_or_run(args) -> None:
+    """Records the home, then takes its lock, then refuses while a cleanup works; cleanup does the reverse
+    (lock, then look for runs), so one of the two always sees the other."""
+    remember_places(args)
+    hold_active_lock(poc_home(args))
+    busy = active_runs([default_home()], CLEANUP_LOCK)
+    if busy:
+        raise Fail("a cleanup is in progress; let it finish, then re-run:\n" + indent("\n".join(busy)))
 
 
 # --- Cleanup: everything a check or run leaves on the machine, except results and snapshots
@@ -2165,15 +2241,34 @@ class CleanupFilter:
 
 
 def remove_tree(path: str) -> None:
-    """shutil.rmtree that also removes read-only files (git objects on Windows)."""
-    def retry(func, p, _exc):
-        os.chmod(p, stat.S_IWRITE)
-        func(p)
+    """shutil.rmtree that also gets past read-only files (git objects on Windows), read-only directories and
+    directories it cannot open (an agent's chmod 000): it opens them up and tries each such path once more."""
+    root, retried = os.path.abspath(path), set()
 
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=retry)
-    else:
-        shutil.rmtree(path, onerror=retry)
+    def retry(_func, p, exc):
+        if not os.path.lexists(p):
+            return  # already removed by an earlier retry of its directory
+        if p in retried:
+            raise exc[1] if isinstance(exc, tuple) else exc
+        retried.add(p)
+        parent = os.path.dirname(p)
+        for d in ([parent] if parent == root or parent.startswith(root + os.sep) else []) + [p]:
+            try:
+                os.chmod(d, stat.S_IRWXU if os.path.isdir(d) and not os.path.islink(d) else stat.S_IREAD | stat.S_IWRITE)
+            except OSError:
+                pass
+        if os.path.isdir(p) and not os.path.islink(p):
+            rmtree(p)
+        else:
+            os.remove(p)
+
+    def rmtree(p: str) -> None:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(p, onexc=retry)
+        else:
+            shutil.rmtree(p, onerror=retry)
+
+    rmtree(path)
 
 
 def remove_project_pins(config_path: str, keys: list[str]) -> None:
@@ -2233,7 +2328,8 @@ def snapshot_note(marker: dict) -> str | None:
         return None
     where = f"{snap.get('repository_id')} @ {(snap.get('revision') or '')[:12]}"
     if not snap.get("built_by_poc"):
-        return f"{where}: already indexed before the PoC; nothing to remove"
+        return (f"{where}: already indexed when this checkout was checked (by someone else, or by an earlier PoC "
+                "run whose checkout is gone); nothing to remove now")
     when = (snap.get("at") or "")[:10]
     if "local" in str(snap.get("storage") or "").lower():
         return (f"{where}: on-device snapshot the PoC built on {when}; the CLI's own cleanup removes it during later "
@@ -2243,26 +2339,53 @@ def snapshot_note(marker: dict) -> str | None:
             "repository")
 
 
+def gone(path: str) -> bool:
+    """The folder no longer exists, as opposed to being out of reach: its parent is there. A home on an unmounted
+    or locked volume is out of reach, and must keep its entry and its revision pins."""
+    return not os.path.exists(path) and os.path.isdir(os.path.dirname(path.rstrip("\\/")))
+
+
 def tidy_places(homes: list[str], workdirs: list[str], places_path: str) -> list[str]:
     """Removes the now-empty folders this script created and drops list entries of places that are gone."""
     pruned = []
     for d in [os.path.join(h, ".active") for h in homes] + workdirs + homes:
         pruned += prune_owned_dirs(d)
-    places = read_json(places_path, None)
-    if isinstance(places, dict):
-        kept = {k: [p for p in v if os.path.exists(p)] for k, v in places.items() if isinstance(v, list)}
-        kept = {k: v for k, v in kept.items() if v}
-        try:
-            if kept:
-                write_json(places_path, kept)
-            else:
-                os.remove(places_path)
-        except OSError:
-            pass
+    if os.path.isdir(default_home()):
+        with places_lock():
+            places = read_json(places_path, None)
+            if isinstance(places, dict):
+                removed_now = {path_key(d) for d in pruned}  # their parents may be gone too: not "out of reach"
+                kept = {k: [p for p in v if not gone(p) and path_key(p) not in removed_now]
+                        for k, v in places.items() if isinstance(v, list)}
+                kept = {k: v for k, v in kept.items() if v}
+                try:
+                    if kept:
+                        write_json(places_path, kept)
+                    else:
+                        os.remove(places_path)
+                except OSError:
+                    pass
+        if not os.path.exists(places_path):
+            remove_quietly(places_path + ".lock")
     return pruned + prune_owned_dirs(default_home())
 
 
 def cmd_cleanup(args) -> int:
+    try:
+        return _cleanup(args)
+    finally:
+        if _ACTIVE.get("path"):  # left early: refused, declined or failed
+            release_active_lock()
+            prune_owned_dirs(os.path.join(default_home(), ".active"))
+
+
+def _cleanup(args) -> int:
+    if not args.dry_run:
+        # Held until the deletions are done: a check or run starting meanwhile sees it and refuses.
+        try:
+            hold_active_lock(default_home(), CLEANUP_LOCK)
+        except Fail:
+            raise Fail("another cleanup is in progress; let it finish") from None
     # Every home and workdir: the default ones, those used before (listed in the default home), and the ones given.
     places_path = os.path.join(default_home(), PLACES_FILE)
     places = read_json(places_path, {}) or {}
@@ -2305,7 +2428,7 @@ def cmd_cleanup(args) -> int:
         name = os.path.basename(key.rstrip("\\/"))
         if path_key(key) in targets:
             pins.append(key)
-        elif (path_key(os.path.dirname(key.rstrip("\\/"))) in workdir_keys and not os.path.exists(key)
+        elif (path_key(os.path.dirname(key.rstrip("\\/"))) in workdir_keys and gone(key)
               and CHECKOUT_NAME_RE.fullmatch(name) and filt.matches_name(name)):
             pins.append(key)  # its checkout is already gone
 
@@ -2324,9 +2447,14 @@ def cmd_cleanup(args) -> int:
     temps, helpers = [], []
     if not filt.narrowed:
         tmp = tempfile.gettempdir()
-        temps = [os.path.join(tmp, n) for n in sorted(os.listdir(tmp)) if n.startswith(TEMP_PREFIX)]
-        results = [d for d in glob.glob(os.path.join("poc-results", "*")) if os.path.isfile(os.path.join(d, "config.json"))]
-        for d in dict.fromkeys(os.path.realpath(r) for r in results + args.results):
+        # A shared /tmp also holds other users' runs: only the user's own items.
+        temps = [os.path.join(tmp, n) for n in sorted(os.listdir(tmp)) if n.startswith(TEMP_PREFIX)
+                 and (not hasattr(os, "getuid") or os.lstat(os.path.join(tmp, n)).st_uid == os.getuid())]
+        for r in args.results:
+            if not os.path.isfile(os.path.join(r, "config.json")):
+                log(f"--results {r}: not a results directory (no config.json); left alone")
+        results = glob.glob(os.path.join("poc-results", "*")) + args.results
+        for d in dict.fromkeys(os.path.realpath(r) for r in results if os.path.isfile(os.path.join(r, "config.json"))):
             helpers += [os.path.join(d, s) for s in (".bin", ".air-context") if os.path.isdir(os.path.join(d, s))]
 
     notes = [n for n in (snapshot_note(m) for _, m in checkouts) if n]
@@ -2360,6 +2488,7 @@ def cmd_cleanup(args) -> int:
     if args.dry_run:
         return 0
     if not any(items for _, items in sections):
+        release_active_lock()
         tidy_places(homes, workdirs, places_path)  # empty folders and stale list entries only; nothing to ask about
         return 0
     if not args.yes:
@@ -2368,28 +2497,40 @@ def cmd_cleanup(args) -> int:
         if input("Delete everything listed above? [y/N] ").strip().lower() not in ("y", "yes"):
             log("Nothing was deleted")
             return 0
+    active = active_runs(homes)  # a run that was already starting while the list was shown
+    if active:
+        raise Fail("a check or run started; nothing was deleted. Re-run cleanup once it has finished:\n"
+                   + indent("\n".join(active)))
 
     failures = []
 
-    def attempt(what: str, fn, *a) -> None:
+    def attempt(what: str, fn, *a) -> bool:
         try:
             fn(*a)
-        except (OSError, Fail, ValueError) as e:
+            return True
+        except Exception as e:  # report and go on: one stuck item must not leave the rest behind
             failures.append(f"{what}: {e}")
+            return False
 
-    for path, _ in checkouts:
+    done = {"checkout": 0, "revision pin": 0, "cache folder": 0, "temporary item": 0, "results helper folder": 0}
+    for path, marker in checkouts:
         attempt(f"git's file-system monitor in {path}", stop_git_monitor, path)
-        attempt(f"checkout {path}", remove_tree, path)
-    if pins:
-        attempt(f"revision pins in {config_path}", remove_project_pins, config_path, pins)
-    for p in caches + helpers:
-        attempt(p, remove_tree, p)
-    for p in temps:
-        attempt(p, remove_tree if os.path.isdir(p) and not os.path.islink(p) else os.remove, p)
+        if attempt(f"checkout {path}", remove_tree, path):
+            done["checkout"] += 1
+        elif os.path.isdir(path) and read_checkout_marker(path) is None:
+            # Its .git went first: mark what is left again, so the next cleanup still finishes it.
+            attempt(f"mark of {path}", lambda: (make_private_dirs(os.path.join(path, ".git")),
+                                                write_json(checkout_marker(path), marker)))
+    if pins and attempt(f"revision pins in {config_path}", remove_project_pins, config_path, pins):
+        done["revision pin"] = len(pins)
+    for kind, items in (("cache folder", caches), ("results helper folder", helpers)):
+        done[kind] = sum(attempt(p, remove_tree, p) for p in items)
+    done["temporary item"] = sum(attempt(p, remove_tree if os.path.isdir(p) and not os.path.islink(p) else os.remove, p)
+                                 for p in temps)
+    release_active_lock()
     pruned = tidy_places(homes, workdirs, places_path)
 
-    log(f"Removed {len(checkouts)} checkout(s), {len(pins)} revision pin(s), {len(caches)} cache folder(s), "
-        f"{len(temps)} temporary item(s), {len(helpers)} results helper folder(s)"
+    log("Removed " + ", ".join(f"{n} {kind}(s)" for kind, n in done.items())
         + (f", and {', '.join(short_home(p) for p in pruned)}" if pruned else ""))
     if failures:
         log("Could not remove:\n" + indent("\n".join(failures)))
@@ -2398,8 +2539,7 @@ def cmd_cleanup(args) -> int:
 
 
 def cmd_check(args) -> int:
-    hold_active_lock(poc_home(args))
-    remember_places(args)
+    start_check_or_run(args)
     if args.out:
         make_private_dirs(args.out)
         start_log(os.path.join(args.out, "check.log"))
@@ -2417,8 +2557,7 @@ def cmd_check(args) -> int:
 
 
 def cmd_run(args) -> int:
-    hold_active_lock(poc_home(args))
-    remember_places(args)
+    start_check_or_run(args)
     templates = load_templates(args.templates)
     agent = AGENTS[args.agent](args)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
