@@ -3,7 +3,7 @@
     "Cell claude-code+claude-opus-5-5+medium of BenchRoom (many files, large repos), exported from the Agentic Benchmark page on the run pair below.",
     "jbcontext 0.9.24.2076 on the release channel, claude-code 2.1.337, flags --auto.",
     "Warning: Older-run fallback: using build 7834872 instead of latest stable build 7836254; newer run pairs were excluded.",
-    "The arm run WITHOUT jbcontext: TeamCity build #271, the baseline of this declared configuration.",
+    "The arm run WITHOUT jbcontext: TeamCity build #315, the baseline of this declared configuration.",
     "costUsd: mean USD per task, from the run's trajectory analysis (avg_cost_usd)",
     "turns: mean primary-agent steps per task, from the junie_primary_steps_avg build statistic",
     "toolCalls: mean tool calls per task, from the junie_number_tool_calls_avg build statistic",
@@ -16,15 +16,15 @@
   "model": "claude-opus-5-5",
   "effort": "medium",
   "taskCount": 219,
-  "resolvedRate": 0.5205,
+  "resolvedRate": 0.5479,
   "run": {
-    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsJbResearchPrivateSweBenchAllValidIdsAllIterationsManyFilesOrLargeRepoWithSeedsEmbark/7848433",
-    "startedAt": "20261211T153905+0000"
+    "pipeline": "https://matterhorn.internal.teamcity.cloud/buildConfiguration/Matterhorn_BenchmarksV1_AggregateExecutionsJbResearchPrivateSweBenchAllValidIdsAllIterationsManyFilesOrLargeRepoWithSeedsEmbark/7858502",
+    "startedAt": "20261214T094018+0000"
   },
   "metrics": {
-    "costUsd": 0.9796,
-    "turns": 29.37,
-    "toolCalls": 115.05,
-    "latencyMs": 351215.0
+    "costUsd": 0.9615,
+    "turns": 30.05,
+    "toolCalls": 111.38,
+    "latencyMs": 348279.0
   }
 }

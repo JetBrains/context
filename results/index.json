@@ -1,7 +1,7 @@
 {
   "$comment": [
     "Manifest of the published eval results: a dataset or arm not named here is invisible to the CLI, which cannot list a directory.",
-    "Generated on 2026-12-14T06:01:36Z from the latest eligible stable run of each cell.",
+    "Generated on 2026-12-15T06:01:34Z from the latest eligible stable run of each cell.",
     "Run pairs with higher cost, turns, tool calls or latency are excluded; older stable pairs are tried in newest-first order. Resolve rate is ignored by regression filtering.",
     "Source: the Agentic Benchmark page",
     "Tokens are absent rather than zero: this eval publishes no per-task token mean, and the projection reports an absent metric as unmeasured.",
