@@ -1648,7 +1648,10 @@ FILE_WRITE_CMDS = {"mkdir", "touch", "rm", "rmdir", "tee", "truncate", "cp", "mv
 
 def writes_only_temp(bare: str) -> bool:
     """True when every file-changing command writes under a temp dir only, as agents do to unpack a library's
-    sources for reading: `mkdir -p /tmp/x && cd /tmp/x && unzip …`. Relative paths count as temp after `cd <temp>`."""
+    sources for reading: `mkdir -p /tmp/x && cd /tmp/x && unzip …`. Relative paths count as temp after `cd <temp>`,
+    unless a subshell or command substitution could have changed the directory back. Anything unclear is an edit:
+    a quoted path (blanked by the caller), a path with "..", or cp/mv with a separate target-directory option."""
+    relative_ok = not re.search(r"[()`]", bare)
     in_temp = False
     for toks in shell_segments(bare):
         if not toks:
@@ -1669,11 +1672,16 @@ def writes_only_temp(bare: str) -> bool:
             if EDIT_CMDS.search(" " + " ".join(toks)):
                 return False  # sed -i, perl -i, patch, apply_patch
             continue
+        if name in ("cp", "mv") and any(t.startswith("--target-directory") or re.fullmatch(r"-[A-Za-z]*t[A-Za-z]*", t)
+                                        for t in toks[1:]):
+            return False
         targets = args[-1:] if name in ("cp", "mv") else args
         if not targets:
             return False
         for t in targets:
-            if not (TEMP_PATH.match(t) or (in_temp and not t.startswith(("/", "~", "$")))):
+            if t in ("''", "") or ".." in t.split("/"):
+                return False
+            if not (TEMP_PATH.match(t) or (relative_ok and in_temp and not t.startswith(("/", "~", "$")))):
                 return False
     return True
 
@@ -2157,7 +2165,8 @@ def run_fingerprint(t: dict, check: dict, arm: str, args) -> dict:
           "prompt": hashlib.sha256(t["prompt"].encode("utf-8")).hexdigest()[:16], "warmup": not args.no_warmup,
           "subagents": bool(args.subagents)}
     if arm == "with":
-        fp["setup"] = shlex.split(args.setup or "")
+        flags = shlex.split(args.setup or "")
+        fp["setup"] = [] if flags == ["--auto"] else flags  # setup-agent's default is --auto
     return fp
 
 
@@ -2849,8 +2858,9 @@ def cmd_run(args) -> int:
                     except Fail as e:
                         detail("run failed:\n" + indent(traceback.format_exc()))
                         m = {"template": t["id"], "arm": arm, "seed": seed, "agent": agent.name, "status": "error",
-                             "error": str(e)[:500], "model": agent.model, "effort": agent.effort}
-                        write_json(os.path.join(out_dir, "runs", t["id"], f"{arm}-{seed}", "metrics.json"), m)
+                             "error": str(e)[:500], "model": agent.model, "effort": agent.effort, **ident}
+                        os.makedirs(run_dir, exist_ok=True)  # emptied above; the failure may come before run_one made it
+                        write_json(metrics_path, m)
                     if arm == "without" and m.get("jbcontext_calls"):
                         log("    WARNING: the run without Air Context still called jbcontext; check the agent's shell "
                             "profile for a PATH entry that puts ~/.jbcontext/bin first")
