@@ -14,6 +14,7 @@ import argparse
 import atexit
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import platform
@@ -70,6 +71,9 @@ FILE_MANAGER_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 CHECKOUT_NAME_RE = re.compile(r".+-[0-9a-f]{12}")
 TEMP_PREFIX = "poc-air-context-"
 WARMUP_PROMPT = "hi"
+# A run during which the computer slept longer than this is marked interrupted and runs again.
+SLEEP_GAP_S = 60
+RESULTS_LOCK = ".run.lock"  # in the results directory: one run writes there at a time
 ARMS = ("with", "without")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
@@ -1076,6 +1080,7 @@ class ClaudeAgent:
             raise Fail("claude is not on PATH. Install Claude Code: " + (
                 "irm https://claude.ai/install.ps1 | iex" if IS_WIN else "curl -fsSL https://claude.ai/install.sh | bash"))
         self.user_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        self.subagents = bool(getattr(args, "subagents", False))
         settings = read_json(os.path.join(self.user_dir, "settings.json"), {}) or {}
         self.model = args.model or settings.get("model") or os.environ.get("ANTHROPIC_MODEL")
         self.effort = args.effort or settings.get("effortLevel")
@@ -1201,6 +1206,8 @@ sys.exit(p.returncode)
 
     def argv(self, prompt: str, arm: str, nonce: str, cwd: str) -> list[str]:
         denied = ["WebFetch", "WebSearch"] + (["Bash(jbcontext:*)"] if arm == "without" else [])
+        if not self.subagents:
+            denied += ["Agent", "Task"]  # the subagent tool: "Agent" in current Claude Code, "Task" before
         a = [self.bin, "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
              "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--disallowedTools", ",".join(denied)]
         if self.model:
@@ -1253,6 +1260,8 @@ class CodexAgent:
         self.bin = shutil.which("codex")
         if not self.bin:
             raise Fail("codex is not on PATH. Install Codex CLI: npm install -g @openai/codex")
+        self.subagents = bool(getattr(args, "subagents", False))
+        self.no_subagents = [] if self.subagents else self.subagent_features()
         self.user_dir = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
         top = {}
         try:
@@ -1270,6 +1279,15 @@ class CodexAgent:
 
     def version(self) -> str | None:
         return first_line([self.bin, "--version"])
+
+    def subagent_features(self) -> list[str]:
+        """The multi-agent features this Codex version knows; --disable rejects unknown names."""
+        try:
+            out = run([self.bin, "features", "list"], timeout=60, check=False).stdout
+        except Fail:
+            return []
+        known = {line.split()[0] for line in out.splitlines() if line.strip()}
+        return [f for f in ("multi_agent", "multi_agent_v2") if f in known]
 
     def prepare_home(self, home: str, arm: str, nonce: str, bundle: dict | None, block_dir: str,
                      cwd: str) -> dict:
@@ -1300,6 +1318,8 @@ class CodexAgent:
             a += ["-m", self.model]
         if self.effort:
             a += ["-c", f"model_reasoning_effort={self.effort}"]
+        for feature in self.no_subagents:
+            a += ["--disable", feature]
         return a + [cmd_safe(self.bin, prompt)]
 
     def snapshot_side_sessions(self, home: str) -> dict:
@@ -1428,6 +1448,39 @@ class LiveView:
 
 # Its own process group, so Ctrl-C reaches only this script, which then stops the agent and its children.
 NEW_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+
+
+class SleepWatch:
+    """Notices the computer sleeping. A thread wakes every few seconds; a gap far longer than that on either clock
+    means the process was suspended. macOS and Linux stop time.monotonic() during sleep and Windows may not, so both
+    clocks are compared."""
+    TICK = 5.0
+
+    def __init__(self):
+        self.slept = 0.0
+        self._stop = threading.Event()
+
+    def _check(self) -> None:
+        wall, mono = time.time(), time.monotonic()
+        gap = max(wall - self._wall, mono - self._mono)
+        if gap > self.TICK + SLEEP_GAP_S:
+            self.slept += gap - self.TICK
+        self._wall, self._mono = wall, mono
+
+    def _watch(self) -> None:
+        while not self._stop.wait(self.TICK):
+            self._check()
+
+    def __enter__(self):
+        self._wall, self._mono = time.time(), time.monotonic()
+        self._thread = threading.Thread(target=self._watch, name="sleep-watch", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        self._check()
 
 
 def run_session(argv: list[str], cwd: str, env: dict, out_path: str, err_path: str, timeout: float,
@@ -1576,6 +1629,55 @@ def unwrap_shell(cmd: str) -> str:
     return inner.replace("'\\''", "'") if m.group(1) == "'" else inner.replace('\\"', '"')
 
 
+def shell_segments(bare: str) -> list[list[str]]:
+    """The words of each simple command, without env assignments and prefixes such as sudo or time."""
+    out = []
+    for seg in re.split(r"\|\||&&|;|\||\n|\$\(|`|\(", bare):
+        toks = [w for w in seg.strip().split() if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
+        while toks and toks[0] in ("sudo", "time", "nice", "command", "env", "then", "do", "else", "{", "}"):
+            toks = toks[1:]
+        if len(toks) > 2 and toks[0].startswith("$") and toks[1] == "=":  # PowerShell: $x = Get-Content …
+            toks = toks[2:]
+        out.append(toks)
+    return out
+
+
+TEMP_PATH = re.compile(r"(/private)?/tmp(/|$)|/var/folders/|\$\{?TMPDIR\b|\$env:te?mp\b", re.I)
+FILE_WRITE_CMDS = {"mkdir", "touch", "rm", "rmdir", "tee", "truncate", "cp", "mv"}
+
+
+def writes_only_temp(bare: str) -> bool:
+    """True when every file-changing command writes under a temp dir only, as agents do to unpack a library's
+    sources for reading: `mkdir -p /tmp/x && cd /tmp/x && unzip …`. Relative paths count as temp after `cd <temp>`."""
+    in_temp = False
+    for toks in shell_segments(bare):
+        if not toks:
+            continue
+        name = os.path.basename(toks[0])
+        args, skip = [], False
+        for t in toks[1:]:  # redirections are judged separately, in classify_shell
+            if skip:
+                skip = False
+            elif re.fullmatch(r"\d*(<|>>?|<<<?)&?", t):
+                skip = True
+            elif not t.startswith("-") and not re.match(r"\d*[<>]", t):
+                args.append(t)
+        if name == "cd":
+            in_temp = bool(args) and bool(TEMP_PATH.match(args[0]))
+            continue
+        if name not in FILE_WRITE_CMDS:
+            if EDIT_CMDS.search(" " + " ".join(toks)):
+                return False  # sed -i, perl -i, patch, apply_patch
+            continue
+        targets = args[-1:] if name in ("cp", "mv") else args
+        if not targets:
+            return False
+        for t in targets:
+            if not (TEMP_PATH.match(t) or (in_temp and not t.startswith(("/", "~", "$")))):
+                return False
+    return True
+
+
 def classify_shell(cmd: str) -> str:
     cmd = unwrap_shell(cmd)
     if JBCONTEXT_CMD.search(cmd):
@@ -1590,17 +1692,12 @@ def classify_shell(cmd: str) -> str:
                 or target.lower() in ("$null", "nul") or target.lower().startswith(("$env:temp", "$env:tmp")):
             continue
         return "edit"
-    if EDIT_CMDS.search(bare) or GIT_WRITE.search(bare) or PS_EDIT.search(bare):
+    if (EDIT_CMDS.search(bare) and not writes_only_temp(bare)) or GIT_WRITE.search(bare) or PS_EDIT.search(bare):
         return "edit"
     if RUN_CMDS.search(bare):
         return "run"
     words = []
-    for seg in re.split(r"\|\||&&|;|\||\n|\$\(|`|\(", bare):
-        toks = [w for w in seg.strip().split() if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", w)]
-        while toks and toks[0] in ("sudo", "time", "nice", "command", "env", "then", "do", "else", "{", "}"):
-            toks = toks[1:]
-        if len(toks) > 2 and toks[0].startswith("$") and toks[1] == "=":  # PowerShell: $x = Get-Content …
-            toks = toks[2:]
+    for toks in shell_segments(bare):
         if toks:
             name = toks[0]
             name = re.split(r"[\\/]", name)[-1] if re.match(r"[A-Za-z]:[\\/]", name) else os.path.basename(name)
@@ -1951,7 +2048,8 @@ def preflight(agent, out_dir: str, block_dir: str) -> None:
 
 
 def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str, bundle: dict | None,
-            block_dir: str, prices: dict) -> dict:
+            block_dir: str, prices: dict, ident: dict) -> dict:
+    """ident: the run's fingerprint and the tool versions, stored in metrics.json to decide reuse later."""
     run_dir = os.path.join(out_dir, "runs", t["id"], f"{arm}-{seed}")
     os.makedirs(run_dir, exist_ok=True)
     cwd, sha = check["path"], check["sha"]
@@ -1967,30 +2065,35 @@ def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str
         reset_checkout(cwd, sha, quick=quick)
         step(f"checkout reset to {sha[:12]} in {time.monotonic() - t0:.1f} s")
 
+    # From the warm-up to the end of the measured session: a sleep there skews the times and empties the prompt cache.
+    watch = SleepWatch()
     try:
         env = agent.prepare_home(home, arm, nonce, bundle, block_dir, cwd)
         step(f"fresh agent home {home}" + (f" with Air Context ({', '.join(bundle['files'])})"
                                            if arm == "with" and bundle else ", no Air Context, jbcontext blocked"))
         timed_reset(quick=True)
         warm_thread = None
-        if not args.no_warmup:
-            # Same config and run id as the measured session: fills the prompt cache, like an ongoing session.
-            step(f"warm-up session: {WARMUP_PROMPT!r} (fills the prompt cache; not measured)")
-            info_w = run_session(agent.argv(WARMUP_PROMPT, arm, nonce, cwd), cwd, env,
-                                 os.path.join(run_dir, "warmup.jsonl"), os.path.join(run_dir, "warmup.stderr.txt"),
-                                 timeout=300, on_event=LiveView(agent.name, [], cwd, echo=live))
-            if agent.name == "codex":
-                warm_thread = next((e.get("thread_id") for _, e in load_stream(os.path.join(run_dir, "warmup.jsonl"))
-                                    if e.get("type") == "thread.started"), None)
-            if info_w["rc"] != 0:
-                log(f"    warm-up exited {info_w['rc']}")
-            step(f"warm-up done in {info_w['wall_s']:.1f} s")
-            timed_reset(quick=True)
-        before = agent.snapshot_side_sessions(home)
-        step(f"measured session: {' '.join(t['prompt'].split())[:90]}")
-        info = run_session(agent.argv(t["prompt"], arm, nonce, cwd), cwd, env, os.path.join(run_dir, "stream.jsonl"),
-                           os.path.join(run_dir, "stderr.txt"), timeout=args.timeout,
-                           on_event=LiveView(agent.name, t["expected_files"], cwd, echo=live))
+        with watch:
+            if not args.no_warmup:
+                # Same config and run id as the measured session: fills the prompt cache, like an ongoing session.
+                step(f"warm-up session: {WARMUP_PROMPT!r} (fills the prompt cache; not measured)")
+                info_w = run_session(agent.argv(WARMUP_PROMPT, arm, nonce, cwd), cwd, env,
+                                     os.path.join(run_dir, "warmup.jsonl"), os.path.join(run_dir, "warmup.stderr.txt"),
+                                     timeout=300, on_event=LiveView(agent.name, [], cwd, echo=live))
+                if agent.name == "codex":
+                    warm_thread = next((e.get("thread_id") for _, e in load_stream(os.path.join(run_dir, "warmup.jsonl"))
+                                        if e.get("type") == "thread.started"), None)
+                if info_w["rc"] != 0:
+                    log(f"    warm-up exited {info_w['rc']}")
+                step(f"warm-up done in {info_w['wall_s']:.1f} s")
+                timed_reset(quick=True)
+            before = agent.snapshot_side_sessions(home)
+            step(f"measured session: {' '.join(t['prompt'].split())[:90]}")
+            info = run_session(agent.argv(t["prompt"], arm, nonce, cwd), cwd, env, os.path.join(run_dir, "stream.jsonl"),
+                               os.path.join(run_dir, "stderr.txt"), timeout=args.timeout,
+                               on_event=LiveView(agent.name, t["expected_files"], cwd, echo=live))
+        if watch.slept:
+            log(f"    the computer slept for {fmt_dur(watch.slept)} during this run; it will run again next time")
         hook_cost = agent.side_cost(home, cwd, before)
         save_diff(cwd, os.path.join(run_dir, "diff.patch"))
         changed = git(["diff", "--name-only", "HEAD"], cwd=cwd, check=False).stdout.split()
@@ -2011,20 +2114,25 @@ def run_one(agent, t: dict, check: dict, arm: str, seed: int, args, out_dir: str
         "template": t["id"], "arm": arm, "seed": seed, "agent": agent.name, "effort": agent.effort,
         "requested_model": agent.model, "expected_files": t["expected_files"], "sha": sha,
         "started_at": dt.datetime.fromtimestamp(info["epoch0"], dt.timezone.utc).isoformat(timespec="seconds"),
+        **ident,
     }
     run_info = {"rc": info["rc"], "timed_out": info["timed_out"], "epoch0": info["epoch0"],
-                "wall_s": info["wall_s"], "warmup_thread": warm_thread, "timeout_s": args.timeout}
+                "wall_s": info["wall_s"], "warmup_thread": warm_thread, "timeout_s": args.timeout,
+                "slept_s": round(watch.slept)}
     m = finalize_metrics(m, run_info, hook_cost, base)
     write_json(os.path.join(run_dir, "metrics.json"), m)
     return m
 
 
-RUN_KEYS = ("template", "arm", "seed", "agent", "effort", "requested_model", "expected_files", "sha", "started_at")
+RUN_KEYS = ("template", "arm", "seed", "agent", "effort", "requested_model", "expected_files", "sha", "started_at",
+            "fingerprint", "versions")
 
 
 def finalize_metrics(m: dict, run_info: dict, hook_cost: float | None, base: dict) -> dict:
     """Adds the exit status, the hook's side cost and the run's identity."""
-    if run_info.get("timed_out"):
+    if run_info.get("slept_s"):
+        m["status"], m["error"] = "interrupted", f"the computer slept for {fmt_dur(run_info['slept_s'])} during the run"
+    elif run_info.get("timed_out"):
         m["status"], m["error"] = "timeout", f"killed after {run_info.get('timeout_s') or 0:.0f} s"
     elif m["status"] == "ok" and run_info.get("rc"):
         m["status"], m["error"] = "error", f"exited {run_info['rc']}"
@@ -2042,35 +2150,72 @@ def finalize_metrics(m: dict, run_info: dict, hook_cost: float | None, base: dic
     return m
 
 
+def run_fingerprint(t: dict, check: dict, arm: str, args) -> dict:
+    """What a finished run must share with the planned one to be reused. Expected files are left out: a change there
+    only re-scores the saved session."""
+    fp = {"repo": url_key(check.get("url") or ""), "sha": check["sha"],
+          "prompt": hashlib.sha256(t["prompt"].encode("utf-8")).hexdigest()[:16], "warmup": not args.no_warmup,
+          "subagents": bool(args.subagents)}
+    if arm == "with":
+        fp["setup"] = shlex.split(args.setup or "")
+    return fp
+
+
+def reuse_blocker(prev: dict, fp: dict) -> str | None:
+    """Why a finished run cannot stand for the planned one, or None when it can."""
+    old = prev.get("fingerprint")
+    if not isinstance(old, dict):
+        return "it was recorded without a fingerprint"
+    if old.get("repo") != fp["repo"]:
+        return f"it ran on {old.get('repo')}"
+    if old.get("sha") != fp["sha"]:
+        return f"the revision moved from {str(old.get('sha'))[:12]} to {fp['sha'][:12]}"
+    if old.get("prompt") != fp["prompt"]:
+        return "the task's prompt changed"
+    if old.get("warmup") != fp["warmup"]:
+        return "it ran " + ("with" if old.get("warmup") else "without") + " the warm-up session"
+    if old.get("setup") != fp.get("setup"):
+        return "the --setup flags changed"
+    if bool(old.get("subagents", True)) != fp["subagents"]:  # runs recorded before the setting had them on
+        return "subagents were " + ("on" if old.get("subagents", True) else "off")
+    return None
+
+
 def reparse_runs(out_dir: str, config: dict) -> int:
     """Re-derive metrics from the saved event streams, so parser fixes reach old results."""
-    prices = dict(PRICES)
-    prices.update({k.lower(): tuple(v) for k, v in (config.get("prices") or {}).items()})
     expected_by_id = {t["id"]: t.get("expected_files") or [] for t in config.get("templates") or [] if t.get("id")}
     count = 0
     for path in sorted(glob.glob(os.path.join(out_dir, "runs", "*", "*", "metrics.json"))):
         old = read_json(path) or {}
-        run_dir = os.path.dirname(path)
-        stream = os.path.join(run_dir, "stream.jsonl")
-        if not os.path.isfile(stream) or old.get("wall_s") is None:
-            continue
-        start = next((e for _, e in load_stream(stream) if e.get("type") == "_start"), {})
-        run_info = old.get("run_info") or {
-            "rc": 1 if str(old.get("error") or "").startswith("exited") else 0,
-            "timed_out": old.get("status") == "timeout", "timeout_s": config.get("timeout_s"),
-            "warmup_thread": None}
-        run_info.update(wall_s=old["wall_s"], epoch0=start.get("epoch") or run_info.get("epoch0") or 0)
-        expected = expected_by_id.get(old.get("template"), old.get("expected_files") or [])
-        old["expected_files"] = expected
-        ctx = {"prices": prices, "expected": expected, "wall_s": old["wall_s"],
-               "epoch0": run_info["epoch0"], "model": old.get("requested_model"),
-               "warmup_thread": run_info.get("warmup_thread")}
-        m = parse_claude(stream, ctx) if (old.get("agent") or config.get("agent")) == "claude" \
-            else parse_codex(stream, run_dir, ctx)
-        m = finalize_metrics(m, run_info, old.get("hook_cost_usd"), {k: old.get(k) for k in RUN_KEYS})
-        write_json(path, m)
-        count += 1
+        if reparse_run(path, config, expected_by_id.get(old.get("template"), old.get("expected_files") or [])):
+            count += 1
     return count
+
+
+def reparse_run(path: str, config: dict, expected: list[str]) -> dict | None:
+    """Re-derives one run's metrics.json from its event stream; None when there is nothing to re-derive."""
+    prices = dict(PRICES)
+    prices.update({k.lower(): tuple(v) for k, v in (config.get("prices") or {}).items()})
+    old = read_json(path) or {}
+    run_dir = os.path.dirname(path)
+    stream = os.path.join(run_dir, "stream.jsonl")
+    if not os.path.isfile(stream) or old.get("wall_s") is None:
+        return None
+    start = next((e for _, e in load_stream(stream) if e.get("type") == "_start"), {})
+    run_info = old.get("run_info") or {
+        "rc": 1 if str(old.get("error") or "").startswith("exited") else 0,
+        "timed_out": old.get("status") == "timeout", "timeout_s": config.get("timeout_s"),
+        "warmup_thread": None}
+    run_info.update(wall_s=old["wall_s"], epoch0=start.get("epoch") or run_info.get("epoch0") or 0)
+    old["expected_files"] = expected
+    ctx = {"prices": prices, "expected": expected, "wall_s": old["wall_s"],
+           "epoch0": run_info["epoch0"], "model": old.get("requested_model"),
+           "warmup_thread": run_info.get("warmup_thread")}
+    m = parse_claude(stream, ctx) if (old.get("agent") or config.get("agent")) == "claude" \
+        else parse_codex(stream, run_dir, ctx)
+    m = finalize_metrics(m, run_info, old.get("hook_cost_usd"), {k: old.get(k) for k in RUN_KEYS})
+    write_json(path, m)
+    return m
 
 
 # --- In-progress lock: cleanup must not delete a checkout or temp home a running check or run uses
@@ -2575,6 +2720,32 @@ def cmd_check(args) -> int:
     return 0 if all(r["ok"] for r in records) else 2
 
 
+def results_dir(slug: str, repo_key: str, agent, fresh: bool) -> str:
+    """./poc-results/<repo>-<agent>-<model>[-<effort>]: the same command finds its earlier runs. A folder of that
+    name holding another repository gets a suffix; --fresh starts a timestamped folder instead."""
+    name = "-".join([slug, agent.name, agent.model or "default"] + ([agent.effort] if agent.effort else []))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", name)
+    if fresh:
+        return os.path.join("poc-results", f"{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{name}")
+    path = os.path.join("poc-results", name)
+    held = (read_json(os.path.join(path, "config.json")) or {}).get("repo_key")
+    if held and held != repo_key:
+        path += "-" + hashlib.sha256(repo_key.encode("utf-8")).hexdigest()[:6]
+    return path
+
+
+_RESULTS_LOCKS: list = []
+
+
+def lock_results(out_dir: str) -> None:
+    """Held until the process exits; the file stays, so two runs always lock the same one."""
+    fd = os.open(os.path.join(out_dir, RESULTS_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    if not _try_lock(fd):
+        os.close(fd)
+        raise Fail(f"another run is writing to {out_dir}; wait for it to finish, or pass --fresh or --out")
+    _RESULTS_LOCKS.append(fd)
+
+
 def cmd_run(args) -> int:
     start_check_or_run(args)
     templates = load_templates(args.templates)
@@ -2591,11 +2762,13 @@ def cmd_run(args) -> int:
     else:
         extra = None
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    model_tag = re.sub(r"[^A-Za-z0-9.-]+", "-", agent.model or "default")
-    slug = repo_slug(resolve_source(args.repo))
-    out_dir = os.path.realpath(args.out or os.path.join("poc-results", f"{stamp}-{slug}-{agent.name}-{model_tag}"))
+    if args.out and args.fresh:
+        raise Fail("--out and --fresh exclude each other")
+    src = resolve_source(args.repo)
+    repo_key = url_key(src["url"]) if src["url"] else src["local"] or args.repo
+    out_dir = os.path.realpath(args.out or results_dir(repo_slug(src), repo_key, agent, args.fresh))
     make_private_dirs(out_dir)
+    lock_results(out_dir)
     start_log(os.path.join(out_dir, "run.log"))
     log(f"Results: {out_dir}")
     log(f"Detailed log: {os.path.join(out_dir, 'run.log')}")
@@ -2606,13 +2779,12 @@ def cmd_run(args) -> int:
                    or config.get("effort") != agent.effort):
         raise Fail(f"{out_dir} holds results for {config.get('agent')} {config.get('model')} "
                    f"{config.get('effort')}; use another --out")
-    if config.get("repo") and (config["repo"], config.get("revision")) != (args.repo, args.revision):
-        raise Fail(f"{out_dir} holds results for {config['repo']} @ {config.get('revision') or 'default branch'}; "
-                   "use another --out")
+    if config.get("repo_key") and config["repo_key"] != repo_key:
+        raise Fail(f"{out_dir} holds results for {config['repo_key']}; use another --out")
     config.update({
-        "tool_version": TOOL_VERSION, "repo": args.repo, "revision": args.revision, "agent": agent.name, "agent_label": agent.label, "agent_version": agent.version(),
+        "tool_version": TOOL_VERSION, "repo": args.repo, "repo_key": repo_key, "revision": args.revision, "agent": agent.name, "agent_label": agent.label, "agent_version": agent.version(),
         "model": agent.model, "effort": agent.effort, "runs": args.runs, "arms": arms, "warmup": not args.no_warmup,
-        "timeout_s": args.timeout, "prices": extra or config.get("prices"), "templates_file": os.path.realpath(args.templates), "templates": templates,
+        "subagents": bool(args.subagents), "timeout_s": args.timeout, "prices": extra or config.get("prices"), "templates_file": os.path.realpath(args.templates), "templates": templates,
         "jbcontext_version": first_line([jbc_path(), "--version"]), "platform": platform.platform(),
         "started_at": config.get("started_at") or dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
     })
@@ -2639,6 +2811,12 @@ def cmd_run(args) -> int:
         write_json(os.path.join(out_dir, "config.json"), config)
         log(f"Air Context bundle for {agent.label}: {', '.join(bundle['files'])}")
 
+    # The report shows the runs this invocation asks for: these tasks, arms and seeds, with these fingerprints.
+    fingerprints = {t["id"]: {arm: run_fingerprint(t, c, arm, args) for arm in arms} for t, c in ready}
+    config["fingerprints"] = fingerprints
+    write_json(os.path.join(out_dir, "config.json"), config)
+    versions = {"agent": config.get("agent_version")}
+
     results_path = os.path.join(out_dir, "results.jsonl")
     total = args.runs * len(ready) * len(arms)
     done = 0
@@ -2648,13 +2826,26 @@ def cmd_run(args) -> int:
                 order = arms if seed % 2 else list(reversed(arms))
                 for arm in order:
                     done += 1
-                    prev = read_json(os.path.join(out_dir, "runs", t["id"], f"{arm}-{seed}", "metrics.json"))
-                    if prev and prev.get("status") == "ok":
-                        log(f"[{done}/{total}] {t['id']} {arm} run {seed}: kept from an earlier invocation")
+                    run_dir = os.path.join(out_dir, "runs", t["id"], f"{arm}-{seed}")
+                    metrics_path = os.path.join(run_dir, "metrics.json")
+                    prev = read_json(metrics_path)
+                    fp = fingerprints[t["id"]][arm]
+                    why = reuse_blocker(prev, fp) if isinstance(prev, dict) else None
+                    if isinstance(prev, dict) and prev.get("status") == "ok" and why is None:
+                        if prev.get("expected_files") != t["expected_files"] and reparse_run(metrics_path, config,
+                                                                                             t["expected_files"]):
+                            log(f"[{done}/{total}] {t['id']} {arm} run {seed}: kept from an earlier invocation, "
+                                "re-scored for the new expected files")
+                        else:
+                            log(f"[{done}/{total}] {t['id']} {arm} run {seed}: kept from an earlier invocation")
                         continue
-                    log(f"[{done}/{total}] {t['id']} {arm} run {seed}")
+                    log(f"[{done}/{total}] {t['id']} {arm} run {seed}"
+                        + (f": runs again, {why}" if why and prev.get("status") == "ok" else ""))
+                    shutil.rmtree(run_dir, ignore_errors=True)  # nothing of an earlier attempt mixes in
+                    ident = {"fingerprint": fp, "versions": {**versions, **({"jbcontext": config.get("jbcontext_version")}
+                                                                          if arm == "with" else {})}}
                     try:
-                        m = run_one(agent, t, check, arm, seed, args, out_dir, bundle, block_dir, prices)
+                        m = run_one(agent, t, check, arm, seed, args, out_dir, bundle, block_dir, prices, ident)
                     except Fail as e:
                         detail("run failed:\n" + indent(traceback.format_exc()))
                         m = {"template": t["id"], "arm": arm, "seed": seed, "agent": agent.name, "status": "error",
@@ -2744,6 +2935,28 @@ def load_runs(out_dir: str) -> list[dict]:
     return runs
 
 
+def planned_runs(config: dict, runs: list[dict]) -> list[dict]:
+    """The runs the last invocation asked for: its tasks, arms and seeds, recorded with its fingerprints. Others stay
+    on disk, for a later invocation that asks for them again."""
+    if "fingerprints" not in config:  # written before runs had fingerprints
+        return runs
+    fps = config["fingerprints"] or {}
+    arms, n = config.get("arms") or list(ARMS), config.get("runs") or 1
+    return [r for r in runs if r.get("arm") in arms and isinstance(r.get("seed"), int) and r["seed"] <= n
+            and r.get("fingerprint") is not None and fps.get(r.get("template"), {}).get(r.get("arm")) == r["fingerprint"]]
+
+
+def mixed_versions(runs: list[dict]) -> list[str]:
+    """'jbcontext versions: 0.9.21, 0.9.22' for each tool whose version differs between the reported runs."""
+    out = []
+    for key, label in (("agent", "agent"), ("jbcontext", "jbcontext")):
+        seen = sorted({str((r.get("versions") or {}).get(key)) for r in runs
+                       if (r.get("versions") or {}).get(key)})
+        if len(seen) > 1:
+            out.append(f"{label} versions: {', '.join(seen)}")
+    return out
+
+
 def summarize(templates: list[dict], runs: list[dict]) -> dict:
     rows = []
     for t in templates:
@@ -2759,6 +2972,21 @@ def summarize(templates: list[dict], runs: list[dict]) -> dict:
             row[arm] = agg
         row["saved"] = {m: pct_saved(row["with"][m], row["without"][m]) for m in METRICS}
         rows.append(row)
+    ok = [r for r in runs if r.get("status") == "ok"]
+    sub_runs = [r for r in ok if r.get("subagent_calls")]
+    sub_tasks = sorted({r["template"] for r in sub_runs})
+    found = {arm: (sum(1 for r in ok if r["arm"] == arm and r.get("file_found_s") is not None),
+                   sum(1 for r in ok if r["arm"] == arm and r.get("expected_files"))) for arm in ARMS}
+    named = {arm: (sum(1 for r in ok if r["arm"] == arm and r.get("answer_names_expected")),
+                   sum(1 for r in ok if r["arm"] == arm and r.get("expected_files"))) for arm in ARMS}
+    return {"rows": rows, "totals": sum_rows(rows), "found": found, "named": named,
+            "runs_ok": len(ok), "runs_failed": len(runs) - len(ok),
+            "subagent_runs": len(sub_runs), "subagent_tasks": sub_tasks,
+            "totals_without_subagent_tasks": sum_rows([r for r in rows if r["id"] not in sub_tasks]) if sub_tasks else None}
+
+
+def sum_rows(rows: list[dict]) -> dict:
+    """Per metric: the task medians summed over the tasks with both arms measured."""
     totals = {}
     for m in METRICS:
         pairs = [(r["with"][m], r["without"][m]) for r in rows
@@ -2769,13 +2997,7 @@ def summarize(templates: list[dict], runs: list[dict]) -> dict:
         w, wo = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
         totals[m] = {"with": w, "without": wo, "saved": pct_saved(w, wo), "templates": len(pairs),
                      "better": sum(1 for a, b in pairs if a < b)}
-    ok = [r for r in runs if r.get("status") == "ok"]
-    found = {arm: (sum(1 for r in ok if r["arm"] == arm and r.get("file_found_s") is not None),
-                   sum(1 for r in ok if r["arm"] == arm and r.get("expected_files"))) for arm in ARMS}
-    named = {arm: (sum(1 for r in ok if r["arm"] == arm and r.get("answer_names_expected")),
-                   sum(1 for r in ok if r["arm"] == arm and r.get("expected_files"))) for arm in ARMS}
-    return {"rows": rows, "totals": totals, "found": found, "named": named,
-            "runs_ok": len(ok), "runs_failed": len(runs) - len(ok)}
+    return totals
 
 
 def print_summary(summary: dict) -> None:
@@ -2792,7 +3014,12 @@ def print_summary(summary: dict) -> None:
     for row in summary["rows"]:
         print(line(row["id"], {k: {"with": row["with"][k], "without": row["without"][k]} for _, k in cols}))
     print("-" * len(head))
-    print(line("All templates (sum)", summary["totals"]) + "\n")
+    print(line("All templates (sum)", summary["totals"]))
+    if summary.get("subagent_tasks"):
+        print(line("Without subagent tasks", summary["totals_without_subagent_tasks"]))
+        print(f"{summary['subagent_runs']} run(s) started subagents, in {', '.join(summary['subagent_tasks'])}: "
+              "one such run can decide the totals on its own")
+    print()
 
 
 # --- Report
@@ -2801,17 +3028,18 @@ def build_report(out_dir: str, output: str | None = None) -> str:
     config = read_json(os.path.join(out_dir, "config.json")) or {}
     templates = config.get("templates") or []
     checks = read_json(os.path.join(out_dir, "checks.json"), []) or []
-    runs = load_runs(out_dir)
-    known = {t["id"] for t in templates}
-    for r in runs:
-        if r.get("template") not in known:
-            templates.append({"id": r["template"], "prompt": "", "expected_files": r.get("expected_files") or []})
-            known.add(r["template"])
+    runs = planned_runs(config, load_runs(out_dir))
     summary = summarize(templates, runs)
     print_summary(summary)
+    mixed = mixed_versions(runs)
+    for line in mixed:
+        log(f"Note: the runs used different {line}")
     data = {"config": config, "templates": templates, "checks": checks, "runs": runs, "summary": summary,
+            "mixed_versions": mixed,
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
-    payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    # Every "<" escaped, not only "</": a "<!--" and a "<script" in the agents' commands or answers otherwise put the
+    # HTML parser in a state where the data block's </script> no longer ends it, and the page stays blank.
+    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     path = output or os.path.join(out_dir, "report.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(REPORT_HTML.replace("__DATA__", payload))
@@ -2870,6 +3098,9 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
 .tile .k { color: var(--text-2); font-size: 12px; }
 .tile .v { font-size: 30px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 2px; }
 .note { color: var(--text-3); font-size: 12px; }
+.callout { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--surface); color: var(--text-2);
+  font-size: 13px; line-height: 1.5; }
+.callout.warn { border-left: 3px solid var(--warn); }
 section { margin-top: 44px; }
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .seg { display: inline-flex; background: var(--surface); border-radius: 8px; padding: 2px; }
@@ -2983,6 +3214,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
   app.append(el('div', { class: 'meta', text: [C.agent_label || C.agent, C.model, C.effort ? C.effort + ' effort' : null,
     tpls.length + ' task' + (tpls.length === 1 ? '' : 's') + ' × ' + runs + ' run' + (runs === 1 ? '' : 's'),
     (C.started_at || D.generated_at || '').slice(0, 10)].filter(Boolean).join(' · ') }));
+  for (const m of D.mixed_versions || []) app.append(el('div', { class: 'meta', text: 'Runs made with different ' + m }));
 
   // Tiles: change with Air Context, summed over tasks
   app.append(el('div', { class: 'tiles-h', text: 'With Air Context:' }));
@@ -2993,6 +3225,23 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       el('div', { class: 'v', text: t ? pct(t.saved) : '–' })));
   }
   app.append(tiles);
+
+  // Subagents: one run that starts them can outweigh every other run
+  const subTasks = S.subagent_tasks || [];
+  if (subTasks.length) {
+    const X = S.totals_without_subagent_tasks || {};
+    const alt = [['task cost', 'cost_usd'], ['task time', 'wall_s'], ['exploration cost', 'explore_cost_usd'], ['exploration time', 'explore_s']]
+      .map(([l, k]) => l + ' ' + (X[k] ? pct(X[k].saved) : '–')).join(', ');
+    app.append(el('div', { class: 'callout warn', text: `${S.subagent_runs} run${S.subagent_runs === 1 ? '' : 's'} started subagents, in ` +
+      `${subTasks.join(', ')}. Whether an agent starts them is random, and such a run costs and takes many times more than one ` +
+      `that does not, so these tasks can decide the totals on their own. Without them: ${alt}.` }));
+  }
+  if (C.subagents === false) {
+    app.append(el('div', { class: 'callout', text: 'Subagents were off in these runs. Whether an agent starts them is random: ' +
+      'at high effort, a broad task fans out to hundreds of subagent calls in one run and to none in the next, which moves ' +
+      'that task\'s cost and time more than Air Context does. With them off, both arms explore in the main session. ' +
+      'Re-run with --subagents to measure with them.' }));
+  }
 
   // Sessions
   const sec = el('section');
@@ -3208,7 +3457,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
   app.append(det('Numbers', el('div', { class: 'scroll' }, tb)));
 
   const rt = el('table');
-  rt.append(el('thead', {}, el('tr', {}, ...['Task', 'Arm', 'Run', 'Status', 'Exploration', 'Task time', 'Task cost', 'Calls', 'Warm read']
+  rt.append(el('thead', {}, el('tr', {}, ...['Task', 'Arm', 'Run', 'Status', 'Exploration', 'Task time', 'Task cost', 'Calls', 'Subagent calls', 'Warm read']
     .map((h, i) => el('th', { class: i > 3 ? 'n' : null, text: h })))));
   const rb = el('tbody');
   for (const r of (D.runs || []).slice().sort((a, b) => (a.template + a.arm + a.seed).localeCompare(b.template + b.arm + b.seed))) {
@@ -3216,6 +3465,7 @@ pre { white-space: pre-wrap; background: var(--surface); border-radius: 8px; pad
       el('td', { class: r.status === 'ok' ? null : 'st-fail', text: r.status + (r.error ? ': ' + r.error.slice(0, 120) : '') }),
       el('td', { class: 'n', text: dur(r.explore_s) }), el('td', { class: 'n', text: dur(r.wall_s) }),
       el('td', { class: 'n', text: usd(r.cost_usd) }), el('td', { class: 'n', text: String(r.tool_calls ?? '–') }),
+      el('td', { class: r.subagent_calls ? 'n st-warn' : 'n', text: r.subagent_calls ? String(r.subagent_calls) : '–' }),
       el('td', { class: 'n', text: kt(r.first_call_cache_read) })));
   }
   rt.append(rb);
@@ -3288,9 +3538,15 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--arms", default="with,without", help="which arms to run (default with,without)")
     pr.add_argument("--timeout", type=float, default=1800, help="seconds per session before it is killed (default 1800)")
     pr.add_argument("--no-warmup", action="store_true", help="skip the warm-up session: measure cold starts")
+    pr.add_argument("--subagents", action="store_true",
+                    help="let the agent start subagents (off by default: whether it starts them is random, and one "
+                         "run that does outweighs the rest)")
     pr.add_argument("--setup", default="", help="extra flags for `jbcontext setup-agent` in the with arm (default: --auto)")
     pr.add_argument("--prices", help="JSON {model: [input, cache_read, cache_write, output]} USD per 1M tokens")
-    pr.add_argument("--out", help="results directory; re-use one to resume (default ./poc-results/<time>-<agent>-<model>)")
+    pr.add_argument("--out", help="results directory (default ./poc-results/<repo>-<agent>-<model>[-<effort>], so the "
+                                  "same command keeps the finished runs that still match)")
+    pr.add_argument("--fresh", action="store_true",
+                    help="start a new timestamped results directory instead of reusing earlier runs")
     pr.add_argument("--keep-going", action="store_true", help="run the templates that pass the checks even if others fail")
     pr.add_argument("--no-open", action="store_true", help="don't open the report in the browser at the end")
     pr.add_argument("--live", action="store_true",

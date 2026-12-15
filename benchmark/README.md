@@ -48,6 +48,8 @@ The templates file holds only the tasks. The repository comes from the command l
 | `--repo` | Required. Git URL or local clone. A local clone only lends its objects: the checkout gets none of its refs, stash or edits. |
 | `--revision` | Sha, branch or tag. Defaults to the head of the default branch, resolved once per invocation. |
 | `--home` | The PoC home: it holds the checkouts (`checkouts/`) and the locks of checks and runs in progress (`.active/`). Defaults to `$POC_AIR_CONTEXT_HOME`, else `~/air-context-poc`. Put it where the customer's source may live, for example an encrypted volume or a disk with room for a monorepo. |
+| `--subagents` | `run` only. Let the agent start subagents; off by default (see [What a run does](#what-a-run-does)). |
+| `--out`, `--fresh` | `run` only. The results folder; by default `./poc-results/<repo>-<agent>-<model>[-<effort>]`, reused by the next run of the same command (see [Re-running](#re-running)). `--fresh` starts a new timestamped folder instead. |
 
 The script creates its folders, the results folders included, readable by your user only (`0700`): they hold the customer's code. A home other than the default is recorded in `~/air-context-poc/places.json`, so that `cleanup` finds it.
 
@@ -81,11 +83,19 @@ For each run × template × arm (arm order alternates between runs):
 2. **With:** Air Context as `jbcontext setup-agent --agent=<agent>` installs it (`--auto` unless `--setup` says otherwise), copied into that home. **Without:** `jbcontext` is shadowed on `PATH`, and for Claude it is also denied.
 3. **Unique run id** in the system prompt (Claude) or `AGENTS.md` (Codex), so no run reads another run's prompt cache.
 4. **Warm-up** `hi` with the same config and run id. The measured session then starts with the tools and system prompt already cached, as an ongoing session would. *Warm read* in the report confirms it. Use `--no-warmup` to measure cold starts.
-5. **Measured session:** headless, one prompt, web tools off, permissions bypassed. Each stdout event is time-stamped. The agent's changes are saved as `diff.patch`, then the checkout is fully reset (`reset --hard` + `clean -fdx`). Before and after the warm-up a fast status check skips the reset when nothing changed; on macOS and Windows git's file-system monitor makes that check take about 1 s on a monorepo.
+5. **Measured session:** headless, one prompt, web tools and subagents off, permissions bypassed. Each stdout event is time-stamped. The agent's changes are saved as `diff.patch`, then the checkout is fully reset (`reset --hard` + `clean -fdx`). Before and after the warm-up a fast status check skips the reset when nothing changed; on macOS and Windows git's file-system monitor makes that check take about 1 s on a monorepo.
 
 The repository's own agent setup (`.claude/settings.json`, skills, `AGENTS.md`) applies to both arms, as it would for the customer's developers.
 
-Re-running with the same `--out` keeps finished runs and retries failed ones.
+Subagents are off because whether an agent starts them is random. At high effort, a broad task sometimes fans out to hundreds of subagent calls in one run and to none in the next. One such run costs 10–30 times as much as one without, so it decides the totals more than Air Context does. For Claude Code the subagent tool (`Agent`, formerly `Task`) is denied; for Codex the multi-agent features are disabled. `--subagents` turns them back on. The report then flags the runs that started subagents and gives the totals without their tasks.
+
+### Re-running
+
+The results folder is named after the repository, agent, model and effort, so running the same command again finds the earlier runs. A finished run is kept when it matches the planned one: same repository, same commit (a branch that moved runs again), same prompt, warm-up and subagents on or off as before and, with Air Context, the same `--setup` flags. Anything else runs again and replaces it, and the log says why. Failed, timed-out and interrupted runs always run again. A changed `expected_files` list does not rerun anything: the saved session is scored again. Raising `--runs` keeps the runs already made and adds the new ones.
+
+The report covers what the last command asked for: the tasks in its templates file, its `--arms` and its number of runs. Other runs stay in the folder for a later command that asks for them again. Each run records the agent and jbcontext versions it used, and the report notes when they differ between runs. `--fresh` starts a new timestamped folder; `--out <dir>` picks the folder. One `run` writes to a folder at a time.
+
+A run during which the computer slept (a closed laptop lid, for example) is marked `interrupted` and runs again next time. Sleep drops the agent's connection to the model and lets the prompt cache expire, so the run's times and cost would be wrong. Keep the computer awake during `run`; on a Mac, `caffeinate` does not prevent sleep when the lid is closed.
 
 To fix a gold list after a run (an agent found another valid file), edit `expected_files` in the templates file and run `report <results-dir> --reparse --templates <file>`.
 
@@ -93,7 +103,7 @@ To fix a gold list after a run (an agent found another valid file), edit `expect
 
 | | |
 |---|---|
-| Exploration time | Launch until the first edit. With no edit, until the last tool result before the answer. Includes hook time. |
+| Exploration time | Launch until the first edit. With no edit, until the last tool result before the answer. Includes hook time. Writing only under a temp directory (`mkdir -p /tmp/x && cd /tmp/x && unzip …`, to read a library's sources) is not an edit. |
 | Exploration cost | The session's cost times the share of priced model calls made before that point. With Air Context, it includes the prefetch hook's own query-writing call. |
 | Exploration calls | Read/search/navigate tool calls before that point, sub-agents included. |
 | Task time / cost | The measured session, from launch until the agent finishes; the warm-up is not included. Cost: Claude Code's own cost plus the hook's call (Claude), list prices × tokens (Codex). |
@@ -104,14 +114,14 @@ The report shows the change with Air Context in task cost, task time, exploratio
 ## Results
 
 ```
-poc-results/<time>-<repo>-<agent>-<model>/
+poc-results/<repo>-<agent>-<model>[-<effort>]/
   config.json  checks.json  results.jsonl  report.html  run.log
   runs/<template>/<arm>-<run>/  stream.jsonl  warmup.jsonl  metrics.json  diff.patch  transcripts/
 ```
 
 The results folder holds the customer's code verbatim: `stream.jsonl` and the transcripts contain every file the agents read and every command output, `diff.patch` their changes, and `report.html` the questions and answers. Only `run.log` is masked. Treat the folder as the customer's confidential data; `results.jsonl`, `config.json` and the report's numbers are the parts without code.
 
-`run.log` is the detailed log to inspect when something goes wrong. It has everything the terminal shows, plus every command with its exit code and time, the output of failed commands, each session's steps and tool calls (with or without `--live`) and tracebacks. Each invocation appends to it, so a resumed run continues the same file. Credentials in URLs and common token formats are masked. `check --out <dir>` writes `check.log` the same way.
+`run.log` is the detailed log to inspect when something goes wrong. It has everything the terminal shows, plus every command with its exit code and time, the output of failed commands, each session's steps and tool calls (with or without `--live`) and tracebacks. Each invocation appends to it, so a re-run continues the same file. Credentials in URLs and common token formats are masked. `check --out <dir>` writes `check.log` the same way.
 
 ## Cleanup
 
