@@ -499,7 +499,9 @@ def prepare_checkout(parent: str, src: dict, sha: str, depth: int, ref: str | No
             fix = "run `cleanup --revision " + sha[:12] + "`" if read_checkout_marker(path) else "delete it"
             raise Fail(f"{path} is at {head[:12] or 'no commit'}, expected {sha[:12]}; {fix} and re-run")
         speed_up_git(path)
-        reset_checkout(path, sha)
+        log(f"  resetting the existing checkout {short_home(path)} to {sha[:12]} (git reset --hard, git clean)…")
+        with heartbeat("still resetting the checkout", every=30):
+            reset_checkout(path, sha)
         return path, "reused"
     if os.path.isdir(path) and os.listdir(path):
         raise Fail(f"{path} exists and is not a git checkout; move or delete it and re-run")
@@ -517,21 +519,35 @@ def prepare_checkout(parent: str, src: dict, sha: str, depth: int, ref: str | No
     if src["local"]:
         common = git(["rev-parse", "--git-common-dir"], cwd=src["local"]).stdout.strip()
         objects = os.path.realpath(os.path.join(src["local"], common, "objects"))
-        with open(os.path.join(path, ".git", "objects", "info", "alternates"), "w", encoding="utf-8") as f:
+        # newline="\n": git would read a Windows "\r\n" as part of the path.
+        with open(os.path.join(path, ".git", "objects", "info", "alternates"), "w", encoding="utf-8", newline="\n") as f:
             f.write(objects + "\n")
         how = f"objects shared from {src['local']}"
     else:
         fetch = ["fetch", "-q", "--no-tags"] + (["--depth", str(depth)] if depth > 0 else []) + ["origin", sha]
+        log(f"  downloading {sha[:12]}" + (f" (depth {depth})" if depth > 0 else " with its full history")
+            + f" from {redact(src['url'])}; a large repository takes many minutes, and git prints no progress here. "
+              "Passing a local clone as --repo skips the download")
+        t0 = time.monotonic()
         try:
-            git(fetch, cwd=path, timeout=4 * 3600)
+            with heartbeat("still downloading", every=30):
+                git(fetch, cwd=path, timeout=4 * 3600)
             how = f"fetched {sha[:12]}" + (f" (depth {depth})" if depth > 0 else "")
         except Fail as e:
-            log(f"  fetching {sha[:12]} by id failed ({e}); fetching all branches instead")
-            git(["fetch", "-q", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=path,
-                timeout=4 * 3600)
+            log(f"  fetching {sha[:12]} by id failed ({e}); downloading all branches instead, which takes longer")
+            with heartbeat("still downloading all branches", every=30):
+                git(["fetch", "-q", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=path,
+                    timeout=4 * 3600)
             how = "fetched all branches"
+        log(f"  downloaded in {fmt_dur(time.monotonic() - t0)}")
     speed_up_git(path)
-    git(["-c", "advice.detachedHead=false", "checkout", "-q", "--detach", sha], cwd=path, timeout=3600)
+    files = git(["ls-tree", "-r", "-z", "--name-only", sha], cwd=path, timeout=600).stdout.count("\0")
+    log(f"  writing {fmt_int(files)} files into {short_home(path)} (git checkout); a large repository takes minutes, "
+        "and git prints no progress here")
+    t0 = time.monotonic()
+    with heartbeat("still writing files", every=30):
+        git(["-c", "advice.detachedHead=false", "checkout", "-q", "--detach", sha], cwd=path, timeout=3600)
+    log(f"  wrote {fmt_int(files)} files in {fmt_dur(time.monotonic() - t0)}")
     # No refs beyond HEAD, so `git log --all` cannot reach the fix.
     for ref in git(["for-each-ref", "--format=%(refname)"], cwd=path).stdout.split():
         git(["update-ref", "-d", ref], cwd=path)

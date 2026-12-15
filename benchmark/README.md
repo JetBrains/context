@@ -51,6 +51,13 @@ The templates file holds only the tasks. The repository comes from the command l
 
 The script creates its folders, the results folders included, readable by your user only (`0700`): they hold the customer's code. A home other than the default is recorded in `~/air-context-poc/places.json`, so that `cleanup` finds it.
 
+**Large repositories: pass a local clone.** With a git URL, the checkout downloads the revision first (only its commit with the default `--fetch-depth 1`, the full history with `0`), which takes many minutes for a large repository. A local clone (`--repo ~/src/shop`) lends its objects instead, so nothing is downloaded. The clone should be:
+
+- complete: a shallow clone breaks `git log` in the agents' sessions, and a partial one (`--filter`) cannot provide the files;
+- recently fetched: without `--revision`, the revision is `origin/HEAD` as of the clone's last fetch.
+
+The clone is only read: its working tree, branches and stash stay as they are. Either way, the checkout then writes every file of the revision, about 3 minutes for 1.5 million files. Git shows no progress during the download and the file writing; the output says which step is running and reports the elapsed time every 30 seconds.
+
 Tasks where the reporter's words differ from the code's are the ones where search pays off. A ticket that already names the file shows nothing.
 
 ## Repository criteria (`check`)
