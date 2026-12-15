@@ -48,9 +48,8 @@ The templates file holds only the tasks. The repository comes from the command l
 | `--repo` | Required. Git URL or local clone. A local clone only lends its objects: the checkout gets none of its refs, stash or edits. |
 | `--revision` | Sha, branch or tag. Defaults to the head of the default branch, resolved once per invocation. |
 | `--home` | The PoC home: it holds the checkouts (`checkouts/`) and the locks of checks and runs in progress (`.active/`). Defaults to `$POC_AIR_CONTEXT_HOME`, else `~/air-context-poc`. Put it where the customer's source may live, for example an encrypted volume or a disk with room for a monorepo. |
-| `--workdir` | Where the checkouts live, if not in `<home>/checkouts`. |
 
-The script creates its folders, the results folders included, readable by your user only (`0700`): they hold the customer's code. A home or workdir other than the defaults is recorded in `~/air-context-poc/places.json`, so that `cleanup` finds it.
+The script creates its folders, the results folders included, readable by your user only (`0700`): they hold the customer's code. A home other than the default is recorded in `~/air-context-poc/places.json`, so that `cleanup` finds it.
 
 Tasks where the reporter's words differ from the code's are the ones where search pays off. A ticket that already names the file shows nothing.
 
@@ -109,7 +108,7 @@ The results folder holds the customer's code verbatim: `stream.jsonl` and the tr
 
 ## Cleanup
 
-`cleanup` puts the machine back as it was before `check` and `run`. It covers the default home, every home and workdir recorded in `places.json`, and those passed with `--home` and `--workdir`. It lists what it will remove, asks for confirmation (`--yes` skips it, `--dry-run` only lists), and refuses while a `check` or `run` is in progress in any of these homes; a `check` or `run` started while `cleanup` works refuses in turn. A home or workdir that is out of reach (on an unmounted or locked volume) keeps its entry in `places.json` and its revision pins, so a later `cleanup` still finds it.
+`cleanup` puts the machine back as it was before `check` and `run`. It covers the default home, every home recorded in `places.json`, and the one passed with `--home`. It lists what it will remove, asks for confirmation (`--yes` skips it, `--dry-run` only lists), and refuses while a `check` or `run` is in progress in any of these homes; a `check` or `run` started while `cleanup` works refuses in turn. A home that is out of reach (on an unmounted or locked volume) keeps its entry in `places.json` and its revision pins, so a later `cleanup` still finds it.
 
 | Removed | |
 |---|---|
@@ -118,7 +117,7 @@ The results folder holds the customer's code verbatim: `stream.jsonl` and the tr
 | Claude Code cache | The per-directory folders Claude Code keeps for the checkouts and the preflight directory (`~/Library/Caches/claude-cli-nodejs` on macOS, `~/.cache/claude-cli-nodejs` on Linux). |
 | Temporary files | Your own `poc-air-context-*` items in the temp directory: agent homes (with copies of the agent's login) left by a run that was killed. |
 | Helper folders | `.bin` and `.air-context` in results directories under `./poc-results` and those passed with `--results`; a directory without the `config.json` of a results directory is left alone. |
-| Directories | The homes, workdirs and `places.json`, once nothing else is left in them, and only the folders this script created. Files a file manager adds (`.DS_Store`, `Thumbs.db`, `desktop.ini`) don't keep a folder from counting as empty. |
+| Directories | The homes, their `checkouts` and `.active` folders, and `places.json`, once nothing else is left in them, and only the folders this script created. Files a file manager adds (`.DS_Store`, `Thumbs.db`, `desktop.ini`) don't keep a folder from counting as empty. |
 
 What stays:
 

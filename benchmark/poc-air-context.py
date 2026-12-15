@@ -57,9 +57,8 @@ VISIBLE_FROM = "M"
 # Pinned snapshot only: the local overlay is per repository, so edits in another clone would leak in.
 OVERLAY_OFF = {"JBCONTEXT_DISABLE_LOCAL_OVERLAY": "1"}
 
-# The PoC home holds checkouts/ (unless --workdir moves them) and .active/: one locked file per check or run in
-# progress, so cleanup leaves their files alone. Homes and workdirs other than the defaults are listed in
-# PLACES_FILE in the default home, so cleanup finds them all.
+# The PoC home holds checkouts/ and .active/: one locked file per check or run in progress, so cleanup leaves their
+# files alone. Homes other than the default are listed in PLACES_FILE in the default home, so cleanup finds them all.
 DEFAULT_HOME = "~/air-context-poc"
 HOME_ENV = "POC_AIR_CONTEXT_HOME"
 PLACES_FILE = "places.json"
@@ -434,9 +433,8 @@ def poc_home(args) -> str:
     return os.path.realpath(os.path.expanduser(getattr(args, "home", None) or os.environ.get(HOME_ENV) or DEFAULT_HOME))
 
 
-def checkouts_dir(args) -> str:
-    workdir = getattr(args, "workdir", None)
-    return os.path.realpath(os.path.expanduser(workdir)) if workdir else os.path.join(poc_home(args), "checkouts")
+def checkouts_dir(home: str) -> str:
+    return os.path.join(home, "checkouts")
 
 
 def default_home() -> str:
@@ -444,20 +442,17 @@ def default_home() -> str:
 
 
 def remember_places(args) -> None:
-    """Lists a home or workdir other than the defaults in the default home, for cleanup."""
-    home, workdir = poc_home(args), checkouts_dir(args)
-    new = [("homes", home)] if home != default_home() else []
-    new += [("workdirs", workdir)] if workdir != os.path.join(home, "checkouts") else []
-    if not new:
+    """Lists a home other than the default in the default home, for cleanup."""
+    home = poc_home(args)
+    if home == default_home():
         return
     make_owned_dirs(default_home())
     path = os.path.join(default_home(), PLACES_FILE)
     with places_lock():
         places = read_json(path, {}) or {}
-        for key, value in new:
-            if value not in places.setdefault(key, []):
-                places[key].append(value)
-        write_json(path, places)
+        homes = places.get("homes") if isinstance(places, dict) and isinstance(places.get("homes"), list) else []
+        if home not in homes:
+            write_json(path, {"homes": homes + [home]})
 
 
 class places_lock:
@@ -495,9 +490,9 @@ def update_checkout_marker(path: str, **fields) -> None:
         write_json(checkout_marker(path), m)
 
 
-def prepare_checkout(workdir: str, src: dict, sha: str, depth: int, ref: str | None = None) -> tuple[str, str]:
+def prepare_checkout(parent: str, src: dict, sha: str, depth: int, ref: str | None = None) -> tuple[str, str]:
     """A clean checkout of sha with origin set. A local clone lends only its objects, not its refs or edits."""
-    path = os.path.join(os.path.realpath(os.path.expanduser(workdir)), f"{repo_slug(src)}-{sha[:12]}")
+    path = os.path.join(os.path.realpath(os.path.expanduser(parent)), f"{repo_slug(src)}-{sha[:12]}")
     if os.path.isdir(os.path.join(path, ".git")):
         head = git(["rev-parse", "HEAD"], cwd=path, check=False).stdout.strip()
         if head != sha:
@@ -800,7 +795,7 @@ class Checker:
 
         add("remote", "pass", src["url"])
         add("revision", "pass", f"{label} → {sha[:12]}" if label != sha else sha[:12])
-        path, how = prepare_checkout(checkouts_dir(self.args), src, sha, self.args.fetch_depth, label)
+        path, how = prepare_checkout(checkouts_dir(poc_home(self.args)), src, sha, self.args.fetch_depth, label)
         out["path"] = path
         add("checkout", "pass", f"{path} ({how})")
 
@@ -2345,22 +2340,20 @@ def gone(path: str) -> bool:
     return not os.path.exists(path) and os.path.isdir(os.path.dirname(path.rstrip("\\/")))
 
 
-def tidy_places(homes: list[str], workdirs: list[str], places_path: str) -> list[str]:
-    """Removes the now-empty folders this script created and drops list entries of places that are gone."""
+def tidy_places(homes: list[str], places_path: str) -> list[str]:
+    """Removes the now-empty folders this script created and drops the entries of homes that are gone."""
     pruned = []
-    for d in [os.path.join(h, ".active") for h in homes] + workdirs + homes:
+    for d in [os.path.join(h, ".active") for h in homes] + [checkouts_dir(h) for h in homes] + homes:
         pruned += prune_owned_dirs(d)
     if os.path.isdir(default_home()):
         with places_lock():
             places = read_json(places_path, None)
             if isinstance(places, dict):
                 removed_now = {path_key(d) for d in pruned}  # their parents may be gone too: not "out of reach"
-                kept = {k: [p for p in v if not gone(p) and path_key(p) not in removed_now]
-                        for k, v in places.items() if isinstance(v, list)}
-                kept = {k: v for k, v in kept.items() if v}
+                kept = [p for p in places.get("homes") or [] if not gone(p) and path_key(p) not in removed_now]
                 try:
                     if kept:
-                        write_json(places_path, kept)
+                        write_json(places_path, {"homes": kept})
                     else:
                         os.remove(places_path)
                 except OSError:
@@ -2386,12 +2379,11 @@ def _cleanup(args) -> int:
             hold_active_lock(default_home(), CLEANUP_LOCK)
         except Fail:
             raise Fail("another cleanup is in progress; let it finish") from None
-    # Every home and workdir: the default ones, those used before (listed in the default home), and the ones given.
+    # Every home: the default one, those used before (listed in the default home), and the one given.
     places_path = os.path.join(default_home(), PLACES_FILE)
     places = read_json(places_path, {}) or {}
     homes = list(dict.fromkeys([default_home(), *places.get("homes", []), poc_home(args)]))
-    workdirs = list(dict.fromkeys([os.path.join(h, "checkouts") for h in homes] + places.get("workdirs", [])
-                                  + ([checkouts_dir(args)] if args.workdir else [])))
+    checkout_dirs = [checkouts_dir(h) for h in homes]
     active = active_runs(homes)
     if active:
         raise Fail("a check or run is in progress; wait for it to finish or stop it, then re-run cleanup:\n"
@@ -2400,11 +2392,11 @@ def _cleanup(args) -> int:
     cwd = path_key(os.getcwd())
 
     checkouts, unmarked = [], []
-    for workdir in workdirs:
-        if not os.path.isdir(workdir):
+    for parent in checkout_dirs:
+        if not os.path.isdir(parent):
             continue
-        for name in sorted(os.listdir(workdir)):
-            path = os.path.join(workdir, name)
+        for name in sorted(os.listdir(parent)):
+            path = os.path.join(parent, name)
             if name.startswith(".") or not os.path.isdir(path):
                 continue
             marker = read_checkout_marker(path)
@@ -2422,13 +2414,13 @@ def _cleanup(args) -> int:
     if os.path.isfile(config_path) and not isinstance(config, dict):
         raise Fail(f"{config_path} is not valid JSON; nothing was changed")
     targets = {path_key(p) for p, _ in checkouts}
-    workdir_keys = {path_key(w) for w in workdirs}
+    checkout_dir_keys = {path_key(w) for w in checkout_dirs}
     pins = []
     for key in ((config or {}).get("projects") or {}):
         name = os.path.basename(key.rstrip("\\/"))
         if path_key(key) in targets:
             pins.append(key)
-        elif (path_key(os.path.dirname(key.rstrip("\\/"))) in workdir_keys and gone(key)
+        elif (path_key(os.path.dirname(key.rstrip("\\/"))) in checkout_dir_keys and gone(key)
               and CHECKOUT_NAME_RE.fullmatch(name) and filt.matches_name(name)):
             pins.append(key)  # its checkout is already gone
 
@@ -2459,7 +2451,7 @@ def _cleanup(args) -> int:
 
     notes = [n for n in (snapshot_note(m) for _, m in checkouts) if n]
     print()
-    print("PoC cleanup in " + ", ".join(short_home(w) for w in workdirs if os.path.isdir(w) or w == workdirs[0])
+    print("PoC cleanup in " + ", ".join(short_home(w) for w in checkout_dirs if os.path.isdir(w) or w == checkout_dirs[0])
           + (f" for {args.repo or ''} {args.revision or ''}".rstrip() if filt.narrowed else ""))
     sections = [
         ("Checkouts", [f"{short_home(p)}  ({m.get('url') or m.get('local')} @ {m.get('sha', '')[:12]})" for p, m in checkouts]),
@@ -2489,7 +2481,7 @@ def _cleanup(args) -> int:
         return 0
     if not any(items for _, items in sections):
         release_active_lock()
-        tidy_places(homes, workdirs, places_path)  # empty folders and stale list entries only; nothing to ask about
+        tidy_places(homes, places_path)  # empty folders and stale list entries only; nothing to ask about
         return 0
     if not args.yes:
         if not sys.stdin.isatty():
@@ -2528,7 +2520,7 @@ def _cleanup(args) -> int:
     done["temporary item"] = sum(attempt(p, remove_tree if os.path.isdir(p) and not os.path.islink(p) else os.remove, p)
                                  for p in temps)
     release_active_lock()
-    pruned = tidy_places(homes, workdirs, places_path)
+    pruned = tidy_places(homes, places_path)
 
     log("Removed " + ", ".join(f"{n} {kind}(s)" for kind, n in done.items())
         + (f", and {', '.join(short_home(p) for p in pruned)}" if pruned else ""))
@@ -3252,7 +3244,6 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--revision", help="sha, branch or tag (default: head of the default branch)")
         p.add_argument("--home", help=f"PoC home: holds the checkouts and the in-progress locks (default ${HOME_ENV}, "
                                      f"else {DEFAULT_HOME})")
-        p.add_argument("--workdir", help="where checkouts live (default <home>/checkouts)")
         p.add_argument("--fetch-depth", type=int, default=1, help="history depth for remote fetches; 0 = full (default 1)")
         p.add_argument("--no-index", action="store_true", help="fail instead of indexing a revision that has no index")
         p.add_argument("--index-timeout", type=float, default=4 * 3600, help="seconds to wait for indexing (default 4 h)")
@@ -3280,9 +3271,8 @@ def main(argv: list[str] | None = None) -> int:
 
     pk = sub.add_parser("cleanup", help="remove the checkouts, revision pins and leftovers check and run created "
                                         "(results and snapshots stay)")
-    pk.add_argument("--home", help=f"also clean this PoC home (default ${HOME_ENV}, else {DEFAULT_HOME}); homes and "
-                                   "workdirs used before are cleaned anyway")
-    pk.add_argument("--workdir", help="also clean this checkouts directory")
+    pk.add_argument("--home", help=f"also clean this PoC home (default ${HOME_ENV}, else {DEFAULT_HOME}); homes "
+                                   "used before are cleaned anyway")
     pk.add_argument("--repo", help="only this repository's checkouts: git URL or local clone")
     pk.add_argument("--revision", help="only this revision: a sha (7+ characters) or the branch or tag it was checked out as")
     pk.add_argument("--results", action="append", default=[],
