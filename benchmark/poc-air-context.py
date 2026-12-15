@@ -203,6 +203,16 @@ def git(args: list[str], cwd: str | None = None, **kw) -> subprocess.CompletedPr
     return run(["git", *args], cwd=cwd, **kw)
 
 
+def copy_transcripts(src: str, dest: str) -> None:
+    """Copies an agent's transcripts; a failed copy costs only the transcripts, never the run."""
+    if not os.path.isdir(src):
+        return
+    try:
+        shutil.copytree(src, dest, dirs_exist_ok=True)
+    except (shutil.Error, OSError) as e:
+        log(f"    WARN  could not keep every transcript from {src}: {str(e)[:300]}")
+
+
 def read_json(path: str, default=None):
     try:
         with open(path, encoding="utf-8") as f:
@@ -1222,9 +1232,12 @@ sys.exit(p.returncode)
         return sum(costs) if costs else None
 
     def keep_transcripts(self, home: str, dest: str) -> None:
+        # Flattens projects/<project>/: the project folder name spells out the checkout path, and nesting it under
+        # the results folder overruns Windows' 260-character path limit.
         src = os.path.join(home, ".claude", "projects")
         if os.path.isdir(src):
-            shutil.copytree(src, dest, dirs_exist_ok=True)
+            for project in sorted(os.listdir(src)):
+                copy_transcripts(os.path.join(src, project), dest)
 
     def parse(self, run_dir: str, ctx: dict) -> dict:
         return parse_claude(os.path.join(run_dir, "stream.jsonl"), ctx)
@@ -1296,9 +1309,7 @@ class CodexAgent:
         return None
 
     def keep_transcripts(self, home: str, dest: str) -> None:
-        src = os.path.join(home, ".codex", "sessions")
-        if os.path.isdir(src):
-            shutil.copytree(src, dest, dirs_exist_ok=True)
+        copy_transcripts(os.path.join(home, ".codex", "sessions"), dest)
 
     def parse(self, run_dir: str, ctx: dict) -> dict:
         return parse_codex(os.path.join(run_dir, "stream.jsonl"), run_dir, ctx)
