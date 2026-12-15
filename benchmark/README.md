@@ -12,6 +12,7 @@ python3 poc-air-context.py check poc-templates.json --repo https://github.com/ac
 python3 poc-air-context.py run poc-templates.json --repo https://github.com/acme/shop.git \
   --agent claude --model claude-opus-5-5 --runs 3 --live
 python3 poc-air-context.py report <results-dir>   # rebuild and reopen the report
+python3 poc-air-context.py cleanup   # remove the checkouts, pins and leftovers; results stay
 ```
 
 `run --live` prints each session as it happens: resets, warm-up, hooks and prefetched files, every tool call with its phase, where exploration ends, when an expected file first comes up, and the result. Without it, `run` prints one line per run. At the end the report opens in the browser (`--no-open` to skip; never in a pipe, CI or SSH session).
@@ -46,6 +47,16 @@ The templates file holds only the tasks. The repository comes from the command l
 |---|---|
 | `--repo` | Required. Git URL or local clone. A local clone only lends its objects: the checkout gets none of its refs, stash or edits. |
 | `--revision` | Sha, branch or tag. Defaults to the head of the default branch, resolved once per invocation. |
+| `--home` | The PoC home: it holds the checkouts (`checkouts/`) and the locks of checks and runs in progress (`.active/`). Defaults to `$POC_AIR_CONTEXT_HOME`, else `~/air-context-poc`. Put it where the customer's source may live, for example an encrypted volume or a disk with room for a monorepo. |
+
+The script creates its folders, the results folders included, readable by your user only (`0700`): they hold the customer's code. A home other than the default is recorded in `~/air-context-poc/places.json`, so that `cleanup` finds it.
+
+**Large repositories: pass a local clone.** With a git URL, the checkout downloads the revision first (only its commit with the default `--fetch-depth 1`, the full history with `0`), which takes many minutes for a large repository. A local clone (`--repo ~/src/shop`) lends its objects instead, so nothing is downloaded. The clone should be:
+
+- complete: a shallow clone breaks `git log` in the agents' sessions, and a partial one (`--filter`) cannot provide the files;
+- recently fetched: without `--revision`, the revision is `origin/HEAD` as of the clone's last fetch.
+
+The clone is only read: its working tree, branches and stash stay as they are. Either way, the checkout then writes every file of the revision, about 3 minutes for 1.5 million files. Git shows no progress during the download and the file writing; the output says which step is running and reports the elapsed time every 30 seconds.
 
 Tasks where the reporter's words differ from the code's are the ones where search pays off. A ticket that already names the file shows nothing.
 
@@ -54,7 +65,7 @@ Tasks where the reporter's words differ from the code's are the ones where searc
 | Check | Passes when | Otherwise |
 |---|---|---|
 | remote | The clone has an `origin` remote. | Fail: the repository id comes from it, so nothing can be indexed. |
-| checkout | A dedicated clean checkout of the revision exists under `~/air-context-poc/checkouts`. It has no refs past HEAD, so `git log --all` cannot reach the fix. | |
+| checkout | A dedicated clean checkout of the revision exists under `<home>/checkouts`. It has no refs past HEAD, so `git log --all` cannot reach the fix. | |
 | size | Size class M or above (≥ 2M LOC) and ≤ about 1 GB of source. LOC = source bytes / 40; classes: XXS < 300K, XS < 1M, S < 2M, M < 10M, L < 24M, XL. | Warn: below M, Air Context's cost and latency savings can be invisible. Above the user-mode limit, indexing needs `jbcontext --ci index` with an org service account. |
 | index | The revision is indexed. If not, `jbcontext index --force` indexes exactly HEAD. | Fail, with the reason (too large, not logged in, …). |
 | pin | `repository-revision` is set for the checkout, and `git-remote-url` is unset (when set, the pin is ignored). | Fail. |
@@ -98,14 +109,36 @@ poc-results/<time>-<repo>-<agent>-<model>/
   runs/<template>/<arm>-<run>/  stream.jsonl  warmup.jsonl  metrics.json  diff.patch  transcripts/
 ```
 
+The results folder holds the customer's code verbatim: `stream.jsonl` and the transcripts contain every file the agents read and every command output, `diff.patch` their changes, and `report.html` the questions and answers. Only `run.log` is masked. Treat the folder as the customer's confidential data; `results.jsonl`, `config.json` and the report's numbers are the parts without code.
+
 `run.log` is the detailed log to inspect when something goes wrong. It has everything the terminal shows, plus every command with its exit code and time, the output of failed commands, each session's steps and tool calls (with or without `--live`) and tracebacks. Each invocation appends to it, so a resumed run continues the same file. Credentials in URLs and common token formats are masked. `check --out <dir>` writes `check.log` the same way.
+
+## Cleanup
+
+`cleanup` puts the machine back as it was before `check` and `run`. It covers the default home, every home recorded in `places.json`, and the one passed with `--home`. It lists what it will remove, asks for confirmation (`--yes` skips it, `--dry-run` only lists), and refuses while a `check` or `run` is in progress in any of these homes; a `check` or `run` started while `cleanup` works refuses in turn. A home that is out of reach (on an unmounted or locked volume) keeps its entry in `places.json` and its revision pins, so a later `cleanup` still finds it.
+
+| Removed | |
+|---|---|
+| Checkouts | Each checkout this script created, after stopping git's file-system monitor in it. `--repo` and `--revision` narrow the selection. |
+| Revision pins | Their `projects` entries in the Air Context config (`~/.jbcontext/config.json`, `%LOCALAPPDATA%\JBContext\config.json` on Windows, or under `JBCONTEXT_HOME`), and entries whose checkout folder is already gone. Everything else in the file stays as it is. |
+| Claude Code cache | The per-directory folders Claude Code keeps for the checkouts and the preflight directory (`~/Library/Caches/claude-cli-nodejs` on macOS, `~/.cache/claude-cli-nodejs` on Linux). |
+| Temporary files | Your own `poc-air-context-*` items in the temp directory: agent homes (with copies of the agent's login) left by a run that was killed. |
+| Helper folders | `.bin` and `.air-context` in results directories under `./poc-results` and those passed with `--results`; a directory without the `config.json` of a results directory is left alone. |
+| Directories | The homes, their `checkouts` and `.active` folders, and `places.json`, once nothing else is left in them, and only the folders this script created. Files a file manager adds (`.DS_Store`, `Thumbs.db`, `desktop.ini`) don't keep a folder from counting as empty. |
+
+What stays:
+
+- **Results directories**: the report, `run.log`, transcripts and diffs.
+- **Snapshots**: `cleanup` reports whether the PoC built the revision's snapshot. A remote one cannot be removed on its own: `jbcontext remove-index` removes all your snapshots of the repository, including those of your own clones. The server deletes it about 14 days after its last search. An on-device one is removed by the CLI's own cleanup during later `jbcontext index` runs of the repository.
+- **Checkouts made by earlier versions of this script**: they carry no mark of this script, so `cleanup` lists them and leaves them. Delete them by hand; the next `cleanup` removes their revision pins.
+- **Air Context's own records**: usage statistics and logs of the agents' `jbcontext` calls.
 
 ## Limits
 
 - Per-run cost varies a lot, so use `--runs 3` or more before quoting cost.
 - Air Context through MCP (`--setup "--mcp"`) is not wired, because runs use `--strict-mcp-config`.
 - Codex: there is no official cost, so it is priced from list prices (`--prices` overrides them). Each Codex session has its own cache key, so its warm-up may not warm anything; check *Warm read*.
-- `check` saves the revision pin for each checkout in `~/.jbcontext/config.json`, in project scope.
+- `check` saves the revision pin for each checkout in `~/.jbcontext/config.json`, in project scope; `cleanup` removes it.
 - A repository over the user-mode index limit (50,000 clusters or 1 GB) can only be benchmarked at a revision that is already indexed (org or CI indexing). Pass that revision as `--revision`; `check` warns about the size and passes when the index exists.
 
 # Single-query Claude Code benchmark
