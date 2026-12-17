@@ -16,12 +16,8 @@ The subagent uses MCP search and targeted reads. Reuse its file:line findings an
 
 When a finding needs more context, use `jbcontext explore --at path:line[:column]` on a declaration or a usage with a column. For a known target, pass a symbol or repository-relative file path to `jbcontext explore`. If the subagent is unavailable, pass a focused question instead.
 
-Use the actual reference without brackets in the same worktree. For example, `[0249902a9c.4]` becomes `jbcontext expand 0249902a9c.4`. Choose only the follow-up you need.
-
-- `jbcontext expand <ref> --budget 800` shows unseen lines. Expand again only if useful lines remain.
-- For a declaration, run `jbcontext callers <ref>`, `jbcontext callees <ref>`, `jbcontext references <ref>`, `jbcontext implementations <ref>` or `jbcontext tests <ref>`.
-- Check the path and signature when names collide. Treat partial or heuristic results as leads. Use exact search for exhaustive matches.
+Further reading is optional. If a snippet is enough, act on it. For missing lines, choose a targeted file read or `jbcontext expand <ref> --budget 800` for unseen lines. Use the reference without brackets in the same checkout. For a specific relationship, use `jbcontext callers <ref>`, `callees`, `references`, `implementations` or `tests` on a declaration. Use exact search for exhaustive matches.
 
 Reuse what you have read. An edit alone never requires another lookup. If a reference is stale, look up the target again only when you need new evidence.
 
-If the CLI lacks `explore` or cannot write its local cache, use `jbcontext search "<behavior>"` for discovery, then read the relevant lines. Narrow a retry with `jbcontext search -p <directory> "<behavior>"`.
+If navigation is unavailable or misses the relevant code, try `jbcontext search "<behavior>"` or a focused text search.

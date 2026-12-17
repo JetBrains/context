@@ -1,1 +1,1 @@
-Reuse existing evidence. For local CLI discovery, try `jbcontext explore "<question, symbol or path>"` and follow a returned reference with `jbcontext expand <ref> --budget 800`. Use `jbcontext search` on older builds or `code_search` in MCP mode. Read only the relevant lines.
+Reuse existing evidence. For unfamiliar code, try `jbcontext explore "<behavior>"` or MCP `code_search`. Only if more detail is needed, read the relevant lines directly or use `jbcontext expand <ref>`.

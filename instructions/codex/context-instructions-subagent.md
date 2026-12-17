@@ -2,31 +2,16 @@
 
 ## Code navigation (jbcontext)
 
-Start local code discovery with `jbcontext explore`. Skip discovery if you already have the evidence or the task only concerns Git, builds or running tests.
+When you need to locate unfamiliar code, start with one `jbcontext explore "<behavior and known names>"`. Skip discovery for a known location or when you have enough evidence. Check that the result implements the behavior. A matching name in a sample or UI may point to code owned elsewhere.
 
-Pass a focused question, task, symbol or repository-relative file path for a compact view (default 2000 tokens). Use `--at path:line[:column]` on a declaration, or include the column on a use site. A file gives an outline with member references. Add `--scope <path>` only when related code outside that path can be excluded, since follow-ups inherit it.
+For a known symbol or a large file you can request a compact view with `jbcontext explore Symbol` or `jbcontext explore src/Client.kt`. Use `--at path:line[:column]` for a declaration or include the column for a usage. Use `--scope <directory>` only when related code outside it can be excluded.
 
-```bash
-jbcontext explore "Where are failed HTTP requests retried?" --scope src/ --budget 1500
-jbcontext explore RetryPolicy
-jbcontext explore src/Client.kt
-jbcontext explore --at src/Client.kt:42
-```
-
-Use the actual reference without brackets in the same worktree. For example, `[0249902a9c.4]` becomes `jbcontext expand 0249902a9c.4`. Choose only the follow-up you need.
-
-- `jbcontext expand <ref> --budget 800` shows unseen lines. Expand again only if useful lines remain.
-- For a declaration, run `jbcontext callers <ref>`, `jbcontext callees <ref>`, `jbcontext references <ref>`, `jbcontext implementations <ref>` or `jbcontext tests <ref>`.
-- Check the path and signature when names collide. Treat partial or heuristic results as leads. Use exact search for exhaustive matches.
+Further reading is optional. If a snippet is enough, act on it. For missing lines, choose a targeted file read or `jbcontext expand <ref> --budget 800` for unseen lines. Use the reference without brackets in the same checkout. For a specific relationship, use `jbcontext callers <ref>`, `callees`, `references`, `implementations` or `tests` on a declaration. Use exact search for exhaustive matches.
 
 Reuse what you have read. An edit alone never requires another lookup. If a reference is stale, look up the target again only when you need new evidence.
 
-If the CLI lacks `explore` or cannot write its local cache, use `jbcontext search "<behavior>"` for discovery, then read the relevant lines. Narrow a retry with `jbcontext search -p <directory> "<behavior>"`.
+If navigation is unavailable or misses the relevant code, try `jbcontext search "<behavior>"` or a focused text search.
 
 ## Subagent: `context_explorer`
 
-Use the returned references yourself first. When delegation is authorized and the task spans several unresolved areas, give `context_explorer` a specific question, the worktree and any useful file:line locations or references. Skip delegation when a focused expansion will answer it.
-
-- Spawn with `spawn_agent(agent_type="context_explorer", fork_turns="none", message="<intent>")`.
-- Work on independent tasks while it runs. Use `wait_agent` for its report.
-- Reuse the report's evidence. Expand a returned reference only for missing details.
+If delegation is authorized and independent questions remain, use `spawn_agent(agent_type="context_explorer", fork_turns="none", message="<focused question and relevant paths>")`. Reuse the reported evidence.

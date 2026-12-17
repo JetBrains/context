@@ -28,7 +28,7 @@ For changes in the current checkout, start at the changed declaration with `jbco
 
 - Check affected consumers with `jbcontext callers <ref>` or `jbcontext references <ref>`.
 - Check dependencies with `jbcontext callees <ref>` and overrides with `jbcontext implementations <ref>`.
-- Find coverage with `jbcontext tests <ref>`. Inspect the relevant test with `jbcontext expand <test-ref> --budget 800`.
+- Find coverage with `jbcontext tests <ref>`. If you need more lines, read the test directly or use `jbcontext expand <test-ref> --budget 800`.
 
 Choose only the checks relevant to the diff. Verify partial results with exact search. For deleted code or a different revision, inspect the corresponding diff and revision directly. References apply to the current worktree and become stale after edits.
 

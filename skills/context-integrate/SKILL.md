@@ -14,7 +14,7 @@ A repository guide (AGENTS.md, CLAUDE.md, tool rules under `.ai/`) outranks the 
 3. Find the rule that decides how code is searched, which tools it names, and what it forbids.
 4. Write at most 10 lines to a temporary file:
    - Name the guide section the notes extend.
-   - Where the guide permits local CLI navigation, use `jbcontext explore` with a question, file or symbol. Follow returned references with `jbcontext expand <ref>`.
+   - Where the guide permits local CLI navigation, use `jbcontext explore` with a question, file or symbol. If needed, read a specific range or expand a reference with `jbcontext expand <ref>`.
    - For older builds, use `jbcontext search` for unknown locations. Keep the guide's exact lookup tools for literal matches.
    - Respect the guide's shell and file access restrictions. For MCP-only setups use `code_search`. In Claude Code load `mcp__jbcontext__code_search` with ToolSearch if deferred.
    - Do not restate the general jbcontext instructions or contradict the guide.
