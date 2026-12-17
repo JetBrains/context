@@ -1,1 +1,1 @@
-jbcontext is not logged in: "jbcontext search" and other jbcontext tools will fail in this session. Do not retry them; use grep and local file reads instead. The user has already been told to run "jbcontext login".
+Air Context is signed out. The user has been told to log in. Skip `jbcontext search` and MCP `code_search`. If available, use local `jbcontext explore` with a file, symbol or --at location. Otherwise use exact search and targeted reads.

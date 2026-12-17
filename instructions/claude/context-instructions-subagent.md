@@ -1,81 +1,28 @@
 # Tools
 
-## Code discovery: context-explorer first
+## Code discovery with context-explorer
 
-When a task requires finding or understanding code whose location you don't
-already know, your FIRST code-discovery step MUST be:
+For unfamiliar code whose location is unknown, start with the read-only semantic search subagent when delegation is allowed.
 
+```text
 Task(subagent_type='context-explorer',
      description=<short label>,
      prompt=<1-2 sentence intent describing what to find>)
-
-Start there instead of opening with your own `grep`/`glob`/`bash` searches or
-git history: the subagent runs the semantic exploration in its own context and
-hands back concrete `file:line` references, so you don't burn your context
-re-reading the same files.
-
-This governs *how* you begin code discovery - not whether every task needs it.
-Do NOT call context-explorer when the task doesn't involve locating code:
-
-- the task names the exact file, class, or symbol - open it or grep directly;
-- the relevant file is already open or identified;
-- the work is a git operation (rebase, merge, commit), a test/build run,
-  shell/statusline/config setup, or a review of a diff you already have.
-
-Invoking context-explorer as a formality "to get started" on such tasks wastes
-a subagent round and returns irrelevant findings. It is a research step, not a
-gate to clear - skip it and proceed directly.
-
-When you do use it, the subagent runs up to 3 semantic searches in its own
-context (restricted to `jbcontext search` via `Bash` and `Read` only) and
-returns a short report:
-
-Searched: <one-line summary>
-Findings:
-- <relative/path>:<line> - <description>
-- ...
-Notes: <confidence; whether keyword grep would be more direct here>
-
-Use its findings if they look useful, or ignore them entirely if `Notes:` flags
-the task as keyword-based. You retain full freedom for the rest of the run.
-
-## Semantic Code Search (jbcontext)
-
-You have access to `jbcontext search` for searching the codebase semantically.
-It finds code by meaning, not just keywords.
-
-### Usage
-
-```bash
-jbcontext search "<detailed and descriptive query>"
-jbcontext search -p <path> "<query>"  # <path> must be relative to the project root
 ```
 
-### Query Tips
+The subagent uses MCP search and targeted reads. Reuse its file:line findings and snippets. Skip delegation for a known file or symbol, or when the task needs no code discovery.
 
-- Be descriptive: "function that validates user email addresses" > "email"
-- Include context: "error handling middleware for HTTP requests with logging"
-- Specify what you're looking for: "React component that renders a modal dialog"
+## Local follow-up with jbcontext
 
-### Single-Shot Policy
+When a finding needs more context, use `jbcontext explore --at path:line[:column]` on a declaration or a usage with a column. For a known target, pass a symbol or repository-relative file path to `jbcontext explore`. If the subagent is unavailable, pass a focused question instead.
 
-Use `jbcontext search` as a semantic bootstrap when the relevant file or subsystem is still unknown.
+Use the actual reference without brackets in the same worktree. For example, `[0249902a9c.4]` becomes `jbcontext expand 0249902a9c.4`. Choose only the follow-up you need.
 
-- If no relevant file is open yet, start with one `jbcontext search`.
-- Make the first query specific to the issue's named feature, class, method, config flag, or behavior when available.
-- After the first search, open at least one returned file and inspect it locally.
-- If the first hit is relevant but incomplete, inspect neighboring files locally in that same directory or subsystem before any semantic retry.
-- After the first relevant file or path is known, prefer direct file reads and exact search to inspect nearby code.
-- If a semantic retry is still needed, use `jbcontext search -p <path> ...` with the directory of the best first hit.
+- `jbcontext expand <ref> --budget 800` shows unseen lines. Expand again only if useful lines remain.
+- For a declaration, run `jbcontext callers <ref>`, `jbcontext callees <ref>`, `jbcontext references <ref>`, `jbcontext implementations <ref>` or `jbcontext tests <ref>`.
+- Check the path and signature when names collide. Treat partial or heuristic results as leads. Use exact search for exhaustive matches.
+- After an edit or a stale reference, explore the target again. Use `jbcontext expand <ref> --repeat` after context loss. Reserve `--full` for a necessary complete range since it bypasses the budget.
 
-### Examples
+Stop when the evidence is sufficient. Avoid reopening whole files or repeating the same query.
 
-```bash
-# Find authentication-related code
-jbcontext search "user authentication login flow"
-
-# Narrow to specific directory
-jbcontext search -p src/auth "JWT token validation"
-```
-
-Use `jbcontext search` once to get the initial pointer, then inspect nearby code locally. If that still fails, do a narrowed retry with `-p`.
+If the CLI lacks `explore` or cannot write its local cache, use `jbcontext search "<behavior>"` for discovery, then read the relevant lines. Narrow a retry with `jbcontext search -p <directory> "<behavior>"`.

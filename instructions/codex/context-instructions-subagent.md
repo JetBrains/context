@@ -1,50 +1,33 @@
 # Tools
 
-## Semantic Code Search (jbcontext)
+## Code navigation (jbcontext)
 
-You have access to `jbcontext search` for searching the codebase semantically.
-It finds code by meaning, not just keywords.
+Start local code discovery with `jbcontext explore`. Skip discovery if you already have the evidence or the task only concerns Git, builds or running tests.
 
-### Usage
+Pass a focused question, task, symbol or repository-relative file path for a compact view (default 2000 tokens). Use `--at path:line[:column]` on a declaration, or include the column on a use site. A file gives an outline with member references. Add `--scope <path>` only when related code outside that path can be excluded, since follow-ups inherit it.
 
 ```bash
-jbcontext search "<detailed and descriptive query>"
-jbcontext search -p <path> "<query>"  # <path> must be relative to the project root
+jbcontext explore "Where are failed HTTP requests retried?" --scope src/ --budget 1500
+jbcontext explore RetryPolicy
+jbcontext explore src/Client.kt
+jbcontext explore --at src/Client.kt:42
 ```
 
-### Query Tips
+Use the actual reference without brackets in the same worktree. For example, `[0249902a9c.4]` becomes `jbcontext expand 0249902a9c.4`. Choose only the follow-up you need.
 
-- Be descriptive: "Where is a function that validates user email addresses" > "email"
-- Include context: "Find error handling middleware for HTTP requests with logging"
-- Specify what you're looking for: "React component that renders a modal dialog"
+- `jbcontext expand <ref> --budget 800` shows unseen lines. Expand again only if useful lines remain.
+- For a declaration, run `jbcontext callers <ref>`, `jbcontext callees <ref>`, `jbcontext references <ref>`, `jbcontext implementations <ref>` or `jbcontext tests <ref>`.
+- Check the path and signature when names collide. Treat partial or heuristic results as leads. Use exact search for exhaustive matches.
+- After an edit or a stale reference, explore the target again. Use `jbcontext expand <ref> --repeat` after context loss. Reserve `--full` for a necessary complete range since it bypasses the budget.
 
-### How to use it
+Stop when the evidence is sufficient. Avoid reopening whole files or repeating the same query.
 
-- Start with `jbcontext search` before planning, editing, or exact search in unfamiliar code when you do not yet know the right file, subsystem, implementation, or related test.
-- Use one focused natural-language query per search.
-- Do not start with grep, ripgrep, or find when the search problem is still semantic or exploratory.
-- Once you get a relevant hit, switch to direct file reads. If the first search did not locate the code, run one follow-up search yourself - narrowed with `-p <directory of the best hit>` or reworded in code terms - before considering `context_explorer`.
+If the CLI lacks `explore` or cannot write its local cache, use `jbcontext search "<behavior>"` for discovery, then read the relevant lines. Narrow a retry with `jbcontext search -p <directory> "<behavior>"`.
 
 ## Subagent: `context_explorer`
 
-For broader or multi-step exploration that your own searches did not resolve,
-delegate to the `context_explorer` subagent. It is a read-only agent that runs several
-`jbcontext search` queries in its own context, reads the promising files, and
-returns concrete `file:line` references with inline code snippets and a
-confidence note - so this thread stays uncluttered by intermediate search output
-and does not have to re-read the same files.
+Use the returned references yourself first. When delegation is authorized and the task spans several unresolved areas, give `context_explorer` a specific question, the worktree and any useful file:line locations or references. Skip delegation when a focused expansion will answer it.
 
-### How to spawn it
-
-- Spawn it with: `spawn_agent(agent_type="context_explorer", fork_turns="none", message="<intent>")`
-- `spawn_agent` runs in the background - you can read a file you already know is relevant, check the environment, but don't perform exploration while it's running.
-- Always call `wait_agent` once that known work (if any) is done, otherwise you never get the report.
-- Use its snippets directly: re-open a file it quoted only for lines it did not show.
-
-
-## When to use `jbcontext search` CLI vs. `context_explorer` subagent
-
-Spawning `context_explorer` blocks you until its report arrives, so search
-yourself first. Spawn it only when your own two searches did not locate the
-code, or when the task clearly spans several separate areas you have not
-located yet. Never spawn it once a search hit already names the code to change.
+- Spawn with `spawn_agent(agent_type="context_explorer", fork_turns="none", message="<intent>")`.
+- Work on independent tasks while it runs. Use `wait_agent` for its report.
+- Reuse the report's evidence. Expand a returned reference only for missing details.

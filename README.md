@@ -16,8 +16,8 @@ The CLI is a separate download — see [jetbrains.com/context](https://www.jetbr
 
 | Skill | Description |
 |---|---|
-| `context-search` | `/context-search` — run a semantic code search |
-| `context-research` | `/context-research` — deep codebase exploration using `jbcontext search` and `jbcontext history` |
+| `context-search` | `/context-search` — explore local code and follow references, with semantic search on older builds |
+| `context-research` | `/context-research` — trace a feature through local code and report the evidence |
 | `context-install` | `/context-install` — install the jbcontext CLI |
 | `org-search` | `/org-search` — experimental org-wide semantic search |
 | `dependency-search` | `/dependency-search` — org-wide dependency usage and upgrade research |
@@ -25,7 +25,7 @@ The CLI is a separate download — see [jetbrains.com/context](https://www.jetbr
 
 ### Agents
 
-Read-only exploration subagents that run several `jbcontext search` queries in their own context and return `file:line` references with code snippets — useful for more extensive exploration without cluttering the main thread.
+The read-only exploration subagents return `file:line` findings with supporting excerpts. Codex can follow local CLI references on builds with `jbcontext explore`. Claude uses MCP search and targeted reads.
 
 | Agent | Description |
 |---|---|
@@ -40,6 +40,6 @@ Text payloads for the hooks that `jbcontext setup-agent` installs. The CLI embed
 |---|---|---|
 | `session-start-auth.txt` | SessionStart (`hook session-start-auth`) | Shown to the user when the CLI is not logged in: semantic search is unavailable, run `jbcontext login`. Printed only in that case; a healthy session prints nothing. |
 | `session-start-auth-context.txt` | SessionStart (`hook session-start-auth`) | The matching one-line context for the agent: do not retry `jbcontext search` or `code_search`, the user has been told to log in. |
-| `session-start-instruct.txt` | SessionStart (`hook session-start-instruct`, opt-in) | Reminds the agent to start code discovery with one broad `jbcontext search`. |
+| `session-start-instruct.txt` | SessionStart (`hook session-start-instruct`, opt-in) | Reminds the agent to reuse evidence and choose local CLI navigation or MCP search. |
 | `user-prompt-submit.txt` | UserPromptSubmit (`hook user-prompt-submit`) | The same reminder on each prompt. |
 | `pre-tool-use.txt` | PreToolUse (`hook pre-tool-use`) | The reminder when the agent reaches for `grep`/`rg`/`find` before a semantic search. |

@@ -1,10 +1,25 @@
 # Tools
 
-## Semantic Code Search (jbcontext)
+## Code navigation (jbcontext)
 
-`jbcontext search "<query>"` searches the project's code with a prebuilt index that ranks code blocks by relevance to the query and shows the code of the top results. The query is a short sentence describing the code and/or the names you know, e.g. `jbcontext search "where failed HTTP requests are retried"` or `jbcontext search "RetryPolicy maxAttempts handling"`. Narrow to a directory with `-p <path>`.
+When local code discovery is needed, you MUST start with `jbcontext explore` before broad text searches or file reads. Skip discovery if you already have the evidence or the task only concerns Git, builds or running tests.
 
-- `jbcontext search` is the main way to find code in this project, both by what it does and by the names you know. Make it your first code search in every task and use it for every code lookup after that; use `grep_search` only when you need every literal occurrence of a string.
-- When you review the project codebase, start with `jbcontext search`, using the behavior and the names from the issue, and keep using it for whatever code you need next: definitions, callers and usages, implementations, configuration or registrations. Use `grep_search` only to list every literal occurrence of a string.
-- When you prepare tests, use `jbcontext search` to find the existing tests of the affected code and similar tests to copy the setup from.
-- Run `jbcontext search` on its own and read its whole output: don't pipe it into `head`, `grep` or other commands. Open the files it returns with `open`, not with terminal commands.
+Pass a focused question, task, symbol or repository-relative file path for a compact view (default 2000 tokens). Use `--at path:line[:column]` on a declaration, or include the column on a use site. A file gives an outline with member references. Add `--scope <path>` only when related code outside that path can be excluded, since follow-ups inherit it.
+
+```bash
+jbcontext explore "Where are failed HTTP requests retried?" --scope src/ --budget 1500
+jbcontext explore RetryPolicy
+jbcontext explore src/Client.kt
+jbcontext explore --at src/Client.kt:42
+```
+
+Use the actual reference without brackets in the same worktree. For example, `[0249902a9c.4]` becomes `jbcontext expand 0249902a9c.4`. Choose only the follow-up you need.
+
+- `jbcontext expand <ref> --budget 800` shows unseen lines. Expand again only if useful lines remain.
+- For a declaration, run `jbcontext callers <ref>`, `jbcontext callees <ref>`, `jbcontext references <ref>`, `jbcontext implementations <ref>` or `jbcontext tests <ref>`.
+- Check the path and signature when names collide. Treat partial or heuristic results as leads. Use exact search for exhaustive matches.
+- After an edit or a stale reference, explore the target again. Use `jbcontext expand <ref> --repeat` after context loss. Reserve `--full` for a necessary complete range since it bypasses the budget.
+
+Stop when the evidence is sufficient. Avoid reopening whole files or repeating the same query.
+
+If the CLI lacks `explore` or cannot write its local cache, use `jbcontext search "<behavior>"` for discovery, then read the relevant lines. Narrow a retry with `jbcontext search -p <directory> "<behavior>"`. Use `open` for local reads and `grep_search` for literal matches.
