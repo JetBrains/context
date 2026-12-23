@@ -11,6 +11,18 @@ Give agents the codebase knowledge they need.
 
 The CLI is a separate download — see [jetbrains.com/context](https://www.jetbrains.com/context/) for installation instructions. Binaries come from `download.jetbrains.com`, and `jbcontext upgrade` updates in place.
 
+### Sharing a committed `AGENTS.md`
+
+If several agents use the same file, including through symlinks, running `jbcontext setup-agent` for one agent can replace another agent's instructions. Keep the shared block agent-neutral and review the diff after manual setup.
+
+To maintain the block by hand across [CLI upgrades](https://github.com/JetBrains/context/releases/tag/v0.9.12), run this from the project root and commit the resulting `.jbcontext.json` change:
+
+```sh
+jbcontext config set --shared updates.skip-agents-on-upgrade true
+```
+
+This sets `skipAgentsOnUpgrade` for the project. It skips upgrade-time refreshes of agent setup and still allows explicit `jbcontext setup-agent` runs.
+
 ### Skills
 
 
